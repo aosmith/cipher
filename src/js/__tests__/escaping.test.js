@@ -120,7 +120,7 @@ describe('feed renderer (loadPosts)', () => {
         });
 
         assertNoInjection(container);
-        expect(container.querySelector('.post-meta').textContent).toContain(HOSTILE_NAME);
+        expect(container.querySelector('.post-author').textContent).toContain(HOSTILE_NAME);
     });
 
     test('hostile post content is inert', async () => {

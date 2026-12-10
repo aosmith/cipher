@@ -1,0 +1,15 @@
+{
+  "identifier": "mobile-capability",
+  "description": "Mobile capability for Cipher app",
+  "local": true,
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "shell:allow-open",
+    "barcode-scanner:allow-scan",
+    "barcode-scanner:allow-cancel",
+    "barcode-scanner:allow-check-permissions",
+    "barcode-scanner:allow-request-permissions"
+  ],
+  "platforms": ["iOS", "android"]
+}

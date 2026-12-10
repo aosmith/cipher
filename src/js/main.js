@@ -80,6 +80,20 @@ const Utils = {
             .replace(/\//g, '&#47;');
     },
 
+    // Deterministic gradient avatar from a display name: initials on an HSL
+    // gradient whose hue is hashed from the name, so the same user always
+    // gets the same color with no image assets or network round-trips.
+    avatar(name, className) {
+        const label = String(name || '?').trim() || '?';
+        const initials = label.split(/\s+/).map(part => part.charAt(0)).slice(0, 2).join('').toUpperCase();
+        let hash = 0;
+        for (let i = 0; i < label.length; i++) {
+            hash = ((hash << 5) - hash + label.charCodeAt(i)) | 0;
+        }
+        const hue = Math.abs(hash) % 360;
+        return `<span class="${className}" style="--av-hue: ${hue}">${Utils.escapeHtml(initials)}</span>`;
+    },
+
     // Sanitize a MIME type before it is embedded in a data: URL. Peers control
     // this string; anything that is not a plain type/subtype is rejected.
     safeMimeType(fileType, fallback = 'application/octet-stream') {
@@ -339,6 +353,10 @@ const UI = {
             if (element) {
                 element.classList.toggle('active', id === activeId);
             }
+        });
+        // Keep the bottom tab bar in sync with the active tab.
+        document.querySelectorAll('.bottom-nav-item').forEach(item => {
+            item.classList.toggle('active', item.dataset.nav === activeId && activeId !== '');
         });
     },
 
@@ -1888,7 +1906,7 @@ const PostInteractions = {
         const postEl = document.querySelector(`[data-post-id="${postId}"]`);
         if (postEl) {
             const content = postEl.querySelector('.post-content')?.textContent || '';
-            const author = postEl.querySelector('.post-meta')?.textContent?.split('•')[0]?.trim() || 'Unknown';
+            const author = postEl.querySelector('.post-author')?.textContent?.trim() || 'Unknown';
             document.getElementById('sharePreviewContent').textContent =
                 content.length > 100 ? content.substring(0, 100) + '...' : content;
             document.getElementById('sharePreviewAuthor').textContent = `@${author}`;
@@ -2437,15 +2455,21 @@ async function loadPosts() {
         const postsContainer = document.getElementById('posts');
         const postsStatusMessage = document.getElementById('postsStatusMessage');
 
+        // Paint the composer avatar with the current user's initials.
+        const composerAvatar = document.getElementById('composerAvatar');
+        if (composerAvatar) {
+            composerAvatar.outerHTML = Utils.avatar(currentUser.displayName, 'composer-avatar').replace('<span ', '<span id="composerAvatar" ');
+        }
+
         if (posts.length === 0) {
             postsContainer.innerHTML = '';
             postsStatusMessage.innerHTML = `
-                <div style="text-align: center; padding: var(--spacing-3xl) var(--spacing-lg);">
-                    <h2 style="color: var(--color-text-primary); margin-bottom: var(--spacing-lg); font-size: var(--font-size-2xl);">No Posts Yet</h2>
-                    <p style="color: var(--color-text-secondary); margin-bottom: var(--spacing-xl); font-size: var(--font-size-lg);">Share your thoughts or connect with friends to see their posts</p>
-                    <div style="display: flex; flex-direction: column; gap: var(--spacing-md); align-items: center;">
-                        <button class="btn btn-primary" onclick="showCreatePostPage()" style="max-width: 200px;">Create Post</button>
-                        <button class="btn btn-secondary" onclick="showFriends()" style="max-width: 200px;">Add Friends</button>
+                <div style="text-align: center; padding: var(--spacing-xl) var(--spacing-lg);">
+                    <h2 style="color: var(--color-text-primary); margin-bottom: var(--spacing-xs); font-size: var(--font-size-lg);">No Posts Yet</h2>
+                    <p style="color: var(--color-text-secondary); margin-bottom: var(--spacing-md);">Share your thoughts or connect with friends to see their posts</p>
+                    <div style="display: flex; gap: var(--spacing-sm); justify-content: center;">
+                        <button class="btn btn-primary" onclick="showCreatePostPage()">Create Post</button>
+                        <button class="btn btn-secondary" onclick="showFriends()">Add Friends</button>
                     </div>
                 </div>
             `;
@@ -2463,11 +2487,19 @@ async function loadPosts() {
             postsContainer.innerHTML = postsWithData.map(post => {
                 // post.displayName and post.id both originate from peers.
                 const safePostId = Utils.escapeHtml(post.id);
+                const createdDate = new Date(post.createdAt);
+                const timeLabel = Utils.escapeHtml(PostInteractions.formatTimeAgo(createdDate));
+                const fullTimestamp = Utils.escapeHtml(createdDate.toLocaleString());
+                const isLongPost = (post.content || '').length > 380;
                 return `
                 <div class="post glass-card hover-lift-md" data-post-id="${safePostId}">
                     <div class="post-header">
-                        <div class="post-meta">
-                            ${Utils.escapeHtml(post.displayName || 'Unknown User')} • ${Utils.escapeHtml(new Date(post.createdAt).toLocaleDateString())}
+                        <div class="post-byline">
+                            ${Utils.avatar(post.displayName || '?', 'post-avatar')}
+                            <div class="post-id">
+                                <span class="post-author">${Utils.escapeHtml(post.displayName || 'Unknown User')}</span>
+                                <span class="post-time" title="${fullTimestamp}">${timeLabel}</span>
+                            </div>
                         </div>
                         ${post.userId === currentUser?.id ? `
                             <button class="post-menu-btn" data-post-menu="${safePostId}" title="More options">⋯</button>
@@ -2478,7 +2510,8 @@ async function loadPosts() {
                             ${post.mediaAttachments.map(media => PostManager.createMediaPreview(media)).join('')}
                         </div>
                     ` : ''}
-                    <div class="post-content">${Utils.escapeHtml(post.content)}</div>
+                    <div class="post-content${isLongPost ? ' clamped' : ''}" id="content-${safePostId}">${Utils.escapeHtml(post.content)}</div>
+                    ${isLongPost ? `<button class="post-read-more" data-post-more="${safePostId}">More</button>` : ''}
 
                     <!-- Post Footer: Reactions + Actions -->
                     <div class="post-footer">
@@ -2709,7 +2742,7 @@ async function viewThread(threadId) {
             <div class="thread-message">
                 <div class="post-meta">
                     ${Utils.escapeHtml(getDisplayName(message.senderId))}
-                    • ${Utils.escapeHtml(new Date(message.createdAt).toLocaleDateString())}
+                    • <span title="${Utils.escapeHtml(new Date(message.createdAt).toLocaleString())}">${Utils.escapeHtml(PostInteractions.formatTimeAgo(new Date(message.createdAt)))}</span>
                     ${message.encrypted ? ' • 🔒 Encrypted' : ''}
                 </div>
                 <div class="post-content">
@@ -2813,13 +2846,12 @@ async function loadFriends() {
             html += '<div class="friends-section"><h3>Friends</h3>';
             html += friends.map(friend => {
                 const displayName = formatNameWithFingerprint(friend.displayName, friend.publicKey);
-                const initial = (friend.displayName || 'U').charAt(0).toUpperCase();
                 return `
                 <div class="friend-card">
-                    <div class="friend-avatar">${Utils.escapeHtml(initial)}</div>
+                    ${Utils.avatar(friend.displayName, 'friend-avatar')}
                     <div class="friend-info">
                         <div class="friend-name">${Utils.escapeHtml(displayName)}</div>
-                        <div class="friend-meta">Added ${Utils.escapeHtml(friend.createdAt ? new Date(friend.createdAt).toLocaleDateString() : 'Unknown')}</div>
+                        <div class="friend-meta">Added ${friend.createdAt ? Utils.escapeHtml(PostInteractions.formatTimeAgo(new Date(friend.createdAt))) : 'Unknown'}</div>
                     </div>
                 </div>`;
             }).join('');
@@ -2978,6 +3010,16 @@ document.addEventListener('click', function(event) {
 
     const postMenuBtn = match('[data-post-menu]');
     if (postMenuBtn) { stop(); PostInteractions.showPostMenu(event, postMenuBtn.dataset.postMenu); return; }
+
+    const readMoreBtn = match('[data-post-more]');
+    if (readMoreBtn) {
+        stop();
+        const card = readMoreBtn.closest('.post');
+        const content = card && card.querySelector('.post-content');
+        if (content) content.classList.remove('clamped');
+        readMoreBtn.remove();
+        return;
+    }
 
     const postEditBtn = match('[data-post-edit]');
     if (postEditBtn) { stop(); PostInteractions.editPost(postEditBtn.dataset.postEdit); return; }
@@ -4382,6 +4424,23 @@ async function handleAppForeground(source) {
         console.error(`[LIFECYCLE] iroh_enter_foreground failed (${source}):`, error);
     }
 
+    // A WiFi<->cellular switch while the app stayed foregrounded never left
+    // background, so iroh_enter_foreground's debounce skips its recover() and
+    // the health check only notices ~60s later. iroh cannot detect network
+    // changes by itself on Android, so force the recovery now - recover()
+    // feeds the endpoint the network-change signal it needs. If it fails
+    // (e.g. not initialized) fall through to the health-check path.
+    if (source === 'online' && P2P.initialized) {
+        try {
+            await TauriAPI.invoke('iroh_recover');
+            lastForegroundRecovery = Date.now();
+            console.log('[LIFECYCLE] Network change: forced P2P recovery');
+            return;
+        } catch (error) {
+            console.warn(`[LIFECYCLE] Forced recovery failed (${source}), falling back to health check:`, error);
+        }
+    }
+
     const now = Date.now();
     if (now - lastForegroundRecovery < 3000) {
         return;
@@ -5284,8 +5343,13 @@ async function loadCommunityFeed(communityId) {
         container.innerHTML = postsWithMedia.map(post => `
             <div class="post" style="max-width: 600px; margin: 0 auto var(--spacing-md) auto;">
                 <div class="post-header">
-                    <span class="post-author">${Utils.escapeHtml(post.displayName || 'Unknown')}</span>
-                    <span class="post-time">${Utils.escapeHtml(PostInteractions.formatTimeAgo(new Date(post.createdAt)))}</span>
+                    <div class="post-byline">
+                        ${Utils.avatar(post.displayName || '?', 'post-avatar')}
+                        <div class="post-id">
+                            <span class="post-author">${Utils.escapeHtml(post.displayName || 'Unknown')}</span>
+                            <span class="post-time" title="${Utils.escapeHtml(new Date(post.createdAt).toLocaleString())}">${Utils.escapeHtml(PostInteractions.formatTimeAgo(new Date(post.createdAt)))}</span>
+                        </div>
+                    </div>
                 </div>
                 ${post.mediaAttachments && post.mediaAttachments.length > 0 ? `
                     <div class="post-media" style="margin: var(--spacing-sm) 0;">

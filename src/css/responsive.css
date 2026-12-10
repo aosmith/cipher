@@ -148,13 +148,13 @@
     }
 
     .post {
-        padding: var(--spacing-lg);
-        margin: 0 var(--spacing-lg) var(--spacing-md) var(--spacing-lg);
-        width: calc(100% - var(--spacing-lg) * 2);
+        padding: var(--spacing-md) var(--spacing-lg);
+        margin: 0 0 var(--spacing-sm) 0;
+        width: 100%;
     }
 
     .modal-scrollable {
-        padding: var(--spacing-xl);
+        padding: var(--spacing-xs) var(--spacing-sm) calc(80px + env(safe-area-inset-bottom, 0px));
         margin: 0;
         width: 100%;
         height: auto;
@@ -214,9 +214,11 @@
         margin-bottom: var(--spacing-lg);
     }
 
-    .btn {
-        padding: var(--spacing-lg) var(--spacing-xl);
-        font-size: var(--font-size-lg);
+    #posts,
+    .feed-composer {
+        max-width: 620px;
+        margin-left: auto;
+        margin-right: auto;
     }
 }
 

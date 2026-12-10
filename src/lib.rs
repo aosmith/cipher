@@ -224,7 +224,12 @@ fn main() {
     app.run(|app_handle, event| {
         match event {
             tauri::RunEvent::Resumed => {
-                // Mobile app resumed from background
+                // NOTE: this is a fallback, not the mobile resume signal.
+                // tauri-runtime-wry only maps RunEvent::Resumed from the tao
+                // poll start-cause, so Android activity-resume does NOT fire
+                // it (the Focused(true) branch below does, alongside the
+                // frontend's visibilitychange/pageshow handlers). Kept because
+                // it costs nothing if it ever arrives.
                 println!("[LIFECYCLE] App resumed - triggering foreground handler");
 
                 // Emit event to frontend so it can call iroh_enter_foreground
@@ -244,6 +249,13 @@ fn main() {
                         }
                     } else {
                         println!("[LIFECYCLE] Window lost focus - app may be backgrounding");
+                        // Paired with Focused(true) above. On Android this is
+                        // the native backgrounding signal (onWindowFocusChanged);
+                        // the frontend uses it to pause P2P and checkpoint the
+                        // WAL before the OS can freeze the process.
+                        if let Some(window) = app_handle.get_webview_window(&label) {
+                            let _ = window.emit("app-backgrounding", ());
+                        }
                     }
                 }
             }

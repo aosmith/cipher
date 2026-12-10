@@ -1,6 +1,6 @@
 # Cipher Releases
 
-Pre-compiled binaries for all platforms. Current version: v0.3.2
+Pre-compiled binaries for all platforms. Current version: v0.4.0
 
 ## Directory Structure
 
@@ -26,12 +26,12 @@ releases/
 
 ## Download Latest Version
 
-- **macOS**: [Cipher.dmg](macos/latest/Cipher.dmg)
-- **Windows**: [Cipher.msi](windows/latest/Cipher.msi) *(Coming soon)*
-- **Linux Debian/Ubuntu (ARM64)**: [Cipher.deb](linux/latest/Cipher.deb)
-- **Linux Fedora/RedHat (ARM64)**: [Cipher.rpm](linux/latest/Cipher.rpm)
-- **Android**: [Cipher.apk](android/latest/Cipher.apk)
-- **iOS**: [Cipher.ipa](ios/latest/Cipher.ipa)
+Downloads are hosted on [GitHub Releases](https://github.com/aosmith/cipher/releases).
+
+- **Android**: [Cipher_0.4.0_android.apk](https://github.com/aosmith/cipher/releases/download/v0.4.0/Cipher_0.4.0_android.apk)
+- **macOS**: published with each release once the desktop build is uploaded
+- **Windows**: *(Coming soon)*
+- **iOS**: invite only (TestFlight)
 
 ## Installation Instructions
 

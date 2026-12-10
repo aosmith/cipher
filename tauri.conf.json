@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/schema.json",
   "productName": "Cipher",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "identifier": "com.cipher.social",
   "build": {
     "beforeDevCommand": "",
@@ -11,7 +11,7 @@
   "app": {
     "withGlobalTauri": true,
     "security": {
-      "capabilities": ["default"]
+      "capabilities": ["default", "mobile-capability"]
     },
     "windows": [
       {

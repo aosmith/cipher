@@ -281,6 +281,9 @@ fn main() {
                         }
                     } else {
                         println!("[LIFECYCLE] Window lost focus - app may be backgrounding");
+                        if let Some(window) = app_handle.get_webview_window(&label) {
+                            let _ = window.emit("app-backgrounding", ());
+                        }
                     }
                 }
             }

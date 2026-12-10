@@ -2,6 +2,15 @@
    THEME.CSS - Theme Toggle, Light/Dark Theme
    ======================================== */
 
+/* Match native controls (scrollbars, form fields) to the active theme */
+:root {
+    color-scheme: dark;
+}
+
+:root[data-theme='light'] {
+    color-scheme: light;
+}
+
 /* Light Theme Variables */
 :root[data-theme='light'] {
     --color-background: #f4f6fb;

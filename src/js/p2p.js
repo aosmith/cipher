@@ -633,16 +633,11 @@ const P2P = {
             }
             return true;
         } catch (error) {
-            const errorStr = error.toString();
-
-            // Handle "no peers subscribed" error gracefully - this is expected when alone
-            if (errorStr.includes('NoPeersSubscribedToTopic') || errorStr.includes('No peers subscribed')) {
-                console.log('No peers subscribed to topic yet, will retry with backoff');
-                this.applyPresenceBackoff();
-                return false; // Don't throw, just return false
-            }
-
-            // For other errors, log but don't throw - P2P presence is not critical
+            // Presence is not critical - log and back off; the poll retries.
+            // (The old "No peers subscribed" special case dated from the
+            // pre-1.0 gossip API. broadcast() now accepts unconditionally, so
+            // a solo node's announce succeeds and this catch only sees real
+            // failures: dead topic subscription or broadcast timeout.)
             console.warn('Failed to announce presence (non-critical):', error);
             this.applyPresenceBackoff();
             return false;
@@ -837,6 +832,24 @@ const P2P = {
                 // app could loop here forever offline. Track consecutive unhealthy
                 // checks and force a full reinit (which rebuilds the endpoint) once
                 // recover() has clearly failed to restore connectivity.
+
+                // A very stale broadcast (week-old focus loss, long suspension)
+                // means the endpoint itself is dead - recover() would reuse that
+                // dead endpoint and return Ok anyway. Rebuild it immediately
+                // instead of burning two recover attempts first.
+                const broadcastAge = health.details?.broadcast_age_secs ?? 0;
+                if (broadcastAge > 300) {
+                    console.warn(`[P2P-HEALTH] Broadcast stale for ${broadcastAge}s - rebuilding endpoint immediately`);
+                    try {
+                        await this.initialize(this.userId, this.displayName, this.publicKey, this.deviceId, true);
+                        this.consecutiveUnhealthy = 0;
+                        return true;
+                    } catch (reinitError) {
+                        console.error('[P2P-HEALTH] Full reinit failed:', reinitError);
+                        return false;
+                    }
+                }
+
                 this.consecutiveUnhealthy = (this.consecutiveUnhealthy || 0) + 1;
                 const RECOVER_ATTEMPTS_BEFORE_REINIT = 2;
 

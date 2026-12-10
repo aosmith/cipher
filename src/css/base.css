@@ -148,6 +148,7 @@ body {
     --font-family-primary: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', system-ui, sans-serif;
     --font-size-xs: 0.625rem;
     --font-size-sm: 0.75rem;
+    --font-size-md: 0.9375rem;
     --font-size-base: 1rem;
     --font-size-lg: 1.25rem;
     --font-size-xl: 1.618rem;

@@ -35,5 +35,6 @@
     "moduleNameMapper": {
       "\\.(css|less|scss|sass)$": "<rootDir>/src/js/__tests__/__mocks__/styleMock.js"
     }
-  }
+  },
+  "@tauri-apps/plugin-barcode-scanner": "2.4.0"
 }

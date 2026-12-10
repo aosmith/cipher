@@ -11,6 +11,7 @@
 use bytes::Bytes;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::protocol::Router;
+use iroh::Watcher;
 use iroh_blobs::api::downloader::Downloader;
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::BlobsProtocol;
@@ -329,7 +330,6 @@ pub struct IrohNetwork {
     connected_peers: Arc<Mutex<std::collections::HashSet<iroh::EndpointId>>>,
     peer_retry_counts: Arc<Mutex<HashMap<iroh::EndpointId, PeerRetryState>>>, // Exponential backoff tracking
     peer_heartbeats: Arc<Mutex<HashMap<iroh::EndpointId, std::time::Instant>>>, // Last heartbeat time from each peer
-    pending_subscriptions: Arc<Mutex<Vec<String>>>, // Topics queued for subscription (processed in background)
     /// Recent message hashes for deduplication (gossip protocols may deliver same message via multiple paths)
     recent_message_hashes: Arc<Mutex<RecentMessageCache>>,
     device_seed: [u8; 32], // Device keypair seed for DHT publishing
@@ -396,7 +396,6 @@ impl IrohNetwork {
             connected_peers: Arc::new(Mutex::new(std::collections::HashSet::new())),
             peer_retry_counts: Arc::new(Mutex::new(HashMap::new())),
             peer_heartbeats: Arc::new(Mutex::new(HashMap::new())),
-            pending_subscriptions: Arc::new(Mutex::new(Vec::new())),
             recent_message_hashes: Arc::new(Mutex::new(RecentMessageCache::new())),
             device_seed,
             app_handle,
@@ -463,7 +462,7 @@ impl IrohNetwork {
         {
             match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(endpoint.id()) {
                 Ok(mdns) => {
-                    if let Some(lookup) = endpoint.address_lookup() {
+                    if let Ok(lookup) = endpoint.address_lookup() {
                         lookup.add(mdns);
                         println!("[IROH] mDNS local-network address lookup enabled");
                     }
@@ -624,17 +623,27 @@ impl IrohNetwork {
                     continue;
                 }
 
-                // Construct full EndpointAddr with relay URL for reliable connection
+                // Construct full EndpointAddr with the relay URL when the
+                // database has one. Friends added via QR invites are stored
+                // with an empty relay - bailing out here used to mean they
+                // were never dialed at all. iroh resolves a bare NodeId
+                // through the configured DHT/DNS address lookups, so dial
+                // regardless and let address lookup do the work.
                 let mut peer_node_addr = iroh::EndpointAddr::new(peer_id);
-                if let Ok(url) = relay_url_str.parse() {
-                    peer_node_addr = peer_node_addr.with_relay_url(url);
-                    println!(
-                        "[IROH] Connecting to peer {} with relay: {}",
-                        peer_id, relay_url_str
-                    );
-                } else {
-                    println!("[IROH] Warning: Invalid relay URL for peer {}", peer_id);
-                    continue;
+                if !relay_url_str.is_empty() {
+                    match relay_url_str.parse() {
+                        Ok(url) => {
+                            peer_node_addr = peer_node_addr.with_relay_url(url);
+                            println!(
+                                "[IROH] Connecting to peer {} with relay: {}",
+                                peer_id, relay_url_str
+                            );
+                        }
+                        Err(_) => println!(
+                            "[IROH] Warning: Invalid relay URL for peer {} - dialing via address lookup",
+                            peer_id
+                        ),
+                    }
                 }
 
                 // Register the peer's address in the address book so gossip (which
@@ -753,18 +762,6 @@ impl IrohNetwork {
     /// Subscribe to a gossip topic
     pub async fn subscribe_topic(&self, topic: &str) -> Result<(), String> {
         self.subscribe_topic_with_peers(topic, vec![]).await
-    }
-
-    /// Subscribe to a gossip topic with bootstrap peers (takes iroh::EndpointId directly)
-    #[allow(dead_code)]
-    pub async fn subscribe_with_bootstrap(
-        &self,
-        topic: &str,
-        bootstrap_peers: Vec<iroh::EndpointId>,
-    ) -> Result<(), String> {
-        // Convert NodeIds to strings for the internal method
-        let peer_node_ids: Vec<String> = bootstrap_peers.iter().map(|id| id.to_string()).collect();
-        self.subscribe_topic_with_peers(topic, peer_node_ids).await
     }
 
     /// Subscribe to a gossip topic with bootstrap peers
@@ -1081,9 +1078,26 @@ impl IrohNetwork {
                     };
                     let result = match result {
                         Ok(_) => {
-                            println!("[IROH-STREAM] [OK] Successfully broadcast message to topic '{}'", topic);
-                            // Record REAL broadcast success for health_check()
-                            *self.last_broadcast_success.lock().await = Some(std::time::Instant::now());
+                            // Only count a broadcast as real success if the mesh had at
+                            // least one neighbor to deliver to. With zero neighbors (dead
+                            // endpoint after a suspension) broadcast() returns Ok having
+                            // sent nothing, which used to keep health_check() reporting
+                            // healthy while the app was fully disconnected - so the
+                            // endpoint-rebuild escalation never fired.
+                            let neighbor_count = gossip_receiver.neighbors().count();
+                            if neighbor_count > 0 {
+                                println!(
+                                    "[IROH-STREAM] [OK] Successfully broadcast message to topic '{}' ({} neighbors)",
+                                    topic, neighbor_count
+                                );
+                                // Record REAL broadcast success for health_check()
+                                *self.last_broadcast_success.lock().await = Some(std::time::Instant::now());
+                            } else {
+                                println!(
+                                    "[IROH-STREAM] ⚠️ Broadcast to topic '{}' had 0 neighbors - not counted as success",
+                                    topic
+                                );
+                            }
                             Ok(())
                         }
                         Err(e) => {
@@ -1117,24 +1131,6 @@ impl IrohNetwork {
                 false
             }
             None => false,
-        }
-    }
-
-    /// Unsubscribe from a gossip topic
-    /// This cleanly removes the subscription and stops the message handler
-    #[allow(dead_code)]
-    async fn unsubscribe_topic(&self, topic: &str) -> Result<(), String> {
-        println!("[IROH-UNSUB] Unsubscribing from topic '{}'...", topic);
-
-        let mut topics_guard = self.topics.lock().await;
-        if topics_guard.remove(topic).is_some() {
-            drop(topics_guard);
-            println!("[IROH-UNSUB] [OK] Unsubscribed from topic '{}'", topic);
-            println!("[IROH-UNSUB]   Stream handler will terminate automatically");
-            Ok(())
-        } else {
-            drop(topics_guard);
-            Err(format!("Not subscribed to topic: {}", topic))
         }
     }
 
@@ -1175,26 +1171,6 @@ impl IrohNetwork {
             Ok(Err(e)) => Err(format!("Failed to join gossip mesh with peer: {}", e)),
             Err(_) => Err("Timed out joining gossip mesh after 10s".to_string()),
         }
-    }
-
-    /// Ensure global content topic is subscribed
-    /// This is called by the commands module for backwards compatibility
-    #[allow(dead_code)]
-    pub async fn ensure_global_topic_subscribed(&self) -> Result<(), String> {
-        // Check if already subscribed to global content topic
-        if self.is_topic_subscribed(CONTENT_TOPIC).await {
-            println!("[IROH] Global content topic already subscribed");
-            return Ok(());
-        }
-
-        println!("[IROH] Subscribing to global content topic...");
-        self.subscribe_topic(CONTENT_TOPIC).await?;
-        println!("[IROH] [OK] Subscribed to global content topic");
-
-        // Announce immediately
-        self.announce_presence().await?;
-
-        Ok(())
     }
 
     /// Publish a message to a gossip topic.
@@ -1673,8 +1649,18 @@ impl IrohNetwork {
         let envelope_json = serde_json::to_string(&envelope)
             .map_err(|e| format!("Failed to serialize presence envelope: {}", e))?;
 
-        self.publish_message(CONTENT_TOPIC, P2PMessage::SealedEnvelope { envelope_json })
-            .await
+        // Publish WITHOUT outbox queueing: presence is periodic (the presence
+        // loop regenerates it every cycle) and receivers reject stale copies,
+        // so replaying a backlog of it after a reconnect is pointless - and a
+        // long outage would fill the bounded outbox with presence envelopes
+        // and evict real posts/DMs waiting to be resent.
+        self.publish_message_inner(
+            CONTENT_TOPIC,
+            P2PMessage::SealedEnvelope { envelope_json },
+            false,
+            false,
+        )
+        .await
     }
 
     /// Start background loop for presence announcements
@@ -1956,20 +1942,26 @@ impl IrohNetwork {
         peer_id: iroh::EndpointId,
         relay_url: &str,
     ) {
-        // Construct full EndpointAddr with relay URL for reliable connection
+        // Construct full EndpointAddr with the relay URL when we have one.
+        // An empty (or invalid) stored relay must NOT skip the dial - QR-added
+        // friends are saved with relay="" and used to be un-reconnectable:
+        // the discovery loop bailed here every cycle, forever. iroh resolves
+        // the bare NodeId via DHT/DNS address lookup on its own.
         let mut peer_node_addr = iroh::EndpointAddr::new(peer_id);
-        if let Ok(url) = relay_url.parse() {
-            peer_node_addr = peer_node_addr.with_relay_url(url);
-            println!(
-                "[IROH-DISCOVERY] Connecting to peer {} with relay: {}",
-                peer_id, relay_url
-            );
-        } else {
-            println!(
-                "[IROH-DISCOVERY] Warning: Invalid relay URL for peer {}",
-                peer_id
-            );
-            return;
+        if !relay_url.is_empty() {
+            match relay_url.parse() {
+                Ok(url) => {
+                    peer_node_addr = peer_node_addr.with_relay_url(url);
+                    println!(
+                        "[IROH-DISCOVERY] Connecting to peer {} with relay: {}",
+                        peer_id, relay_url
+                    );
+                }
+                Err(_) => println!(
+                    "[IROH-DISCOVERY] Warning: Invalid relay URL for peer {} - dialing via address lookup",
+                    peer_id
+                ),
+            }
         }
 
         // Register the peer's address so gossip can resolve
@@ -3450,7 +3442,6 @@ impl IrohNetwork {
             connected_peers: self.connected_peers.clone(),
             peer_retry_counts: self.peer_retry_counts.clone(),
             peer_heartbeats: self.peer_heartbeats.clone(),
-            pending_subscriptions: self.pending_subscriptions.clone(),
             recent_message_hashes: self.recent_message_hashes.clone(),
             device_seed: self.device_seed,
             app_handle: self.app_handle.clone(),
@@ -3481,37 +3472,6 @@ impl IrohNetwork {
         }
         if count > 0 {
             println!("[IROH] Aborted {} background loops", count);
-        }
-    }
-
-    /// Queue a topic subscription to be processed in background
-    /// This is used when we can't call subscribe_topic directly (e.g., from spawned tasks)
-    #[allow(dead_code)]
-    pub async fn queue_topic_subscription(&self, topic: String) {
-        let mut pending = self.pending_subscriptions.lock().await;
-        if !pending.contains(&topic) {
-            println!("[IROH] Queuing topic subscription: {}", topic);
-            pending.push(topic);
-        }
-    }
-
-    /// Process any pending topic subscriptions
-    async fn process_pending_subscriptions(&self) {
-        let topics_to_subscribe: Vec<String> = {
-            let mut pending = self.pending_subscriptions.lock().await;
-            std::mem::take(&mut *pending)
-        };
-
-        for topic in topics_to_subscribe {
-            println!("[IROH] Processing pending subscription: {}", topic);
-            if let Err(e) = self.subscribe_topic(&topic).await {
-                println!(
-                    "[IROH] Warning: Failed to subscribe to queued topic {}: {}",
-                    topic, e
-                );
-            } else {
-                println!("[IROH] [OK] Subscribed to queued topic: {}", topic);
-            }
         }
     }
 
@@ -5418,9 +5378,6 @@ impl IrohNetwork {
                     break;
                 }
 
-                // Process any pending topic subscriptions from message handlers
-                network.process_pending_subscriptions().await;
-
                 // Get our node_id
                 let endpoint_guard = network.endpoint.lock().await;
                 if let Some(endpoint) = endpoint_guard.as_ref() {
@@ -5530,8 +5487,12 @@ impl IrohNetwork {
         let endpoint_guard = self.endpoint.lock().await;
         let has_endpoint = endpoint_guard.is_some();
         let relay_connected = if let Some(endpoint) = endpoint_guard.as_ref() {
-            // Check if we have a relay URL (indicates relay connection)
-            endpoint.addr().relay_urls().next().is_some()
+            // Check if the endpoint actually holds a live connection to its
+            // home relay. A dead socket after suspension shows a configured
+            // relay URL but no connected relay - the URL check alone was
+            // always true and told us nothing.
+            let mut relay_status = endpoint.home_relay_status();
+            relay_status.get().iter().any(|s| s.is_connected())
         } else {
             false
         };
@@ -5576,12 +5537,28 @@ impl IrohNetwork {
         let broadcast_age_secs = broadcast_guard.map(|t| now.duration_since(t).as_secs());
         drop(broadcast_guard);
 
+        // Do we have anyone to talk to? With no known peer addresses (fresh
+        // install, no friends yet) an empty mesh is normal, not a reconnect
+        // problem - treating it as one made health_check demand recoveries
+        // forever on single-node setups.
+        let has_known_peers = self
+            .db
+            .get_all_friend_peer_addresses(self.user_id)
+            .map(|addrs| !addrs.is_empty())
+            .unwrap_or(false)
+            || self.has_other_own_devices();
+
         // Determine health.
-        // NOTE: relay_connected is informational only. Relays are an optional NAT-traversal
-        // helper by design; requiring one made health_check demand reconnects forever in
-        // relay-blocked environments, triggering an endless recover() loop.
-        let is_healthy = has_endpoint && has_gossip && has_content_topic && !broadcast_stale;
-        let needs_reconnect = !has_endpoint || !has_gossip || !has_content_topic || broadcast_stale;
+        // An empty mesh is a reconnect problem only when we expect peers AND
+        // our own stack is broken. If the home relay is connected, our stack
+        // works and friends are simply offline - not a reconnect situation.
+        // This is why relay_connected is consulted only as a negative gate
+        // here, not required outright: relay-blocked environments with direct
+        // connections still pass (broadcasts reach neighbors, so the stale
+        // check clears) and never loop.
+        let broadcast_issue = has_known_peers && broadcast_stale && !relay_connected;
+        let is_healthy = has_endpoint && has_gossip && has_content_topic && !broadcast_issue;
+        let needs_reconnect = !has_endpoint || !has_gossip || !has_content_topic || broadcast_issue;
 
         let status = serde_json::json!({
             "healthy": is_healthy,
@@ -5590,6 +5567,8 @@ impl IrohNetwork {
             "relay_connected": relay_connected,
             "has_gossip": has_gossip,
             "has_content_topic": has_content_topic,
+            "has_known_peers": has_known_peers,
+            "broadcast_issue": broadcast_issue,
             "presence_stale": presence_stale,
             "presence_age_secs": presence_age_secs,
             "heartbeat_stale": heartbeat_stale,
@@ -5681,19 +5660,30 @@ impl IrohNetwork {
         self.peer_heartbeats.lock().await.clear();
         self.peer_retry_counts.lock().await.clear();
 
-        // Check if we need to re-subscribe to the content topic.
-        // is_topic_subscribed() treats an entry whose broadcast channel is
-        // closed (stream handler died/panicked) as NOT subscribed and removes
-        // it - previously such a zombie entry made recover() skip the
-        // re-subscribe while publish_message kept failing forever.
-        let has_content_topic = self.is_topic_subscribed(CONTENT_TOPIC).await;
-
-        if !has_content_topic {
-            println!("[IROH-RECOVER] Content topic missing or handler dead, re-subscribing...");
-            self.subscribe_topic(CONTENT_TOPIC).await?;
+        // A long suspension (or WiFi<->cellular switch) leaves the endpoint's relay
+        // sessions, NAT mappings and address lookups stale - re-dialing with them
+        // just fails. Tell iroh the network changed so it re-runs net reporting and
+        // re-establishes its home relay before the discovery loop starts dialing.
+        {
+            let endpoint_guard = self.endpoint.lock().await;
+            if let Some(endpoint) = endpoint_guard.as_ref() {
+                endpoint.network_change().await;
+                println!(
+                    "[IROH-RECOVER] Notified endpoint of network change (relay/address refresh)"
+                );
+            }
         }
 
-        // Restart background loops (the old generation was aborted above)
+        // Restart background loops FIRST (the old generation was aborted above).
+        // The foreground/recover commands wrap this call in a 10s timeout; the
+        // old ordering stopped the loops and then awaited re-subscribe, a
+        // presence broadcast and a device sync request - each waiting up to
+        // 10s for its broadcast ack. When that timeout dropped the future,
+        // every loop stayed dead while health_check kept reporting the
+        // endpoint healthy (the relay reconnects on its own), so nothing ever
+        // restarted them. Everything cancellation-critical completes before
+        // this point; the catch-up tail below runs detached and cannot be
+        // interrupted mid-flight.
         println!("[IROH-RECOVER] Restarting background loops...");
         self.start_presence_loop();
         self.start_heartbeat_sender();
@@ -5703,20 +5693,37 @@ impl IrohNetwork {
         // Try to reconnect to known peers (first pass runs ~1s after spawn)
         self.start_active_peer_discovery();
 
-        // Announce presence immediately
-        if let Err(e) = self.announce_presence().await {
-            println!(
-                "[IROH-RECOVER] Warning: Initial presence announcement failed: {}",
-                e
-            );
-            // Don't fail recovery for this - background loop will retry
-        } else {
-            println!("[IROH-RECOVER] [OK] Initial presence announced");
-        }
+        let network = Arc::new(self.clone_for_background());
+        tokio::spawn(async move {
+            // Check if we need to re-subscribe to the content topic.
+            // is_topic_subscribed() treats an entry whose broadcast channel is
+            // closed (stream handler died/panicked) as NOT subscribed and
+            // removes it - previously such a zombie entry made recover() skip
+            // the re-subscribe while publish_message kept failing forever. A
+            // failure here is fine: the next health check sees the missing
+            // topic and runs recovery again.
+            if !network.is_topic_subscribed(CONTENT_TOPIC).await {
+                println!("[IROH-RECOVER] Content topic missing or handler dead, re-subscribing...");
+                if let Err(e) = network.subscribe_topic(CONTENT_TOPIC).await {
+                    println!("[IROH-RECOVER] Warning: re-subscribe failed: {}", e);
+                }
+            }
 
-        // Send device sync request to catch up on any missed content
-        // This ensures we sync even if we missed presence announcements while disconnected
-        self.request_device_sync().await;
+            // Announce presence immediately
+            if let Err(e) = network.announce_presence().await {
+                println!(
+                    "[IROH-RECOVER] Warning: Initial presence announcement failed: {}",
+                    e
+                );
+                // Don't fail recovery for this - background loop will retry
+            } else {
+                println!("[IROH-RECOVER] [OK] Initial presence announced");
+            }
+
+            // Send device sync request to catch up on any missed content
+            // This ensures we sync even if we missed presence announcements while disconnected
+            network.request_device_sync().await;
+        });
 
         println!("[IROH-RECOVER] Recovery complete");
         Ok(())

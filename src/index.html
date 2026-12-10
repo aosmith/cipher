@@ -43,14 +43,43 @@
             }
 
             var mode = readStored();
-            if (!isValid(mode) && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
-                mode = 'light';
-            }
-            if (!isValid(mode)) {
-                mode = 'dark';
+            var mediaQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+
+            function systemMode() {
+                return mediaQuery && mediaQuery.matches ? 'light' : 'dark';
             }
 
-            root.dataset.theme = mode;
+            function applyMode(next, persistValue) {
+                mode = next;
+                root.dataset.theme = mode;
+                if (persistValue) {
+                    persist(mode);
+                }
+                var checkbox = document.getElementById('color-mode-toggle');
+                if (checkbox) {
+                    checkbox.checked = mode === 'light';
+                }
+            }
+
+            if (isValid(mode)) {
+                // Explicit user choice: honor it, including the toggle wiring.
+                applyMode(mode, false);
+            } else {
+                // No stored choice: follow the OS theme, live.
+                applyMode(systemMode(), false);
+                if (mediaQuery) {
+                    var onOsThemeChange = function () {
+                        if (!isValid(readStored())) {
+                            applyMode(systemMode(), false);
+                        }
+                    };
+                    if (mediaQuery.addEventListener) {
+                        mediaQuery.addEventListener('change', onOsThemeChange);
+                    } else if (mediaQuery.addListener) {
+                        mediaQuery.addListener(onOsThemeChange);
+                    }
+                }
+            }
 
             function syncToggle() {
                 var checkbox = document.getElementById('color-mode-toggle');
@@ -59,13 +88,9 @@
                 }
                 checkbox.checked = mode === 'light';
                 checkbox.addEventListener('change', function () {
-                    mode = checkbox.checked ? 'light' : 'dark';
-                    root.dataset.theme = mode;
-                    persist(mode);
+                    applyMode(checkbox.checked ? 'light' : 'dark', true);
                 });
             }
-
-            persist(mode);
 
             if (document.readyState === 'loading') {
                 document.addEventListener('DOMContentLoaded', syncToggle, { once: true });
@@ -143,18 +168,32 @@
 
             <!-- Dashboard -->
             <div id="dashboard" class="hidden">
+                <!-- Bottom tab bar (logged-in navigation) -->
+                <nav class="bottom-nav" id="bottomNav">
+                    <button class="bottom-nav-item active" data-nav="postsNavLink" onclick="showFeed()"><span class="bn-icon" aria-hidden="true">📰</span><span>Feed</span></button>
+                    <button class="bottom-nav-item" data-nav="messagesNavLink" onclick="showMessages()"><span class="bn-icon" aria-hidden="true">💬</span><span>Chats</span><span class="nav-badge hidden" id="bnMessagesBadge"></span></button>
+                    <button class="bottom-nav-item" data-nav="friendsNavLink" onclick="showFriends()"><span class="bn-icon" aria-hidden="true">👥</span><span>Friends</span></button>
+                    <button class="bottom-nav-item" data-nav="communitiesNavLink" onclick="showCommunities()"><span class="bn-icon" aria-hidden="true">🏘️</span><span>Groups</span></button>
+                    <button class="bottom-nav-item" data-nav="" onclick="toggleHamburgerMenu()"><span class="bn-icon" aria-hidden="true">⋯</span><span>More</span></button>
+                </nav>
                 <!-- Posts Tab -->
                 <div id="postsTab" class="posts">
                     <div class="modal-content" id="postsContent">
                         <div class="modal-scrollable">
+                            <!-- Compact composer: tap to open the full editor -->
+                            <div class="feed-composer" id="feedComposer" onclick="showCreatePostPage()">
+                                <span class="composer-avatar" id="composerAvatar">?</span>
+                                <span class="composer-placeholder">What's on your mind?</span>
+                                <span aria-hidden="true">✏️</span>
+                            </div>
                             <!-- Posts status message for empty state -->
                             <div id="postsStatusMessage" class="text-center">
-                                <div style="text-align: center; padding: var(--spacing-3xl) var(--spacing-lg);">
-                                    <h2 style="color: var(--color-text-primary); margin-bottom: var(--spacing-lg); font-size: var(--font-size-2xl);">No Posts Yet</h2>
-                                    <p style="color: var(--color-text-secondary); margin-bottom: var(--spacing-xl); font-size: var(--font-size-lg);">Share your thoughts or connect with friends to see their posts</p>
-                                    <div style="display: flex; flex-direction: column; gap: var(--spacing-md); align-items: center;">
-                                        <button class="btn btn-primary" onclick="showCreatePostPage()" style="max-width: 200px;">Create Post</button>
-                                        <button class="btn btn-secondary" onclick="showFriends()" style="max-width: 200px;">Add Friends</button>
+                                <div style="text-align: center; padding: var(--spacing-xl) var(--spacing-lg);">
+                                    <h2 style="color: var(--color-text-primary); margin-bottom: var(--spacing-xs); font-size: var(--font-size-lg);">No Posts Yet</h2>
+                                    <p style="color: var(--color-text-secondary); margin-bottom: var(--spacing-md);">Share your thoughts or connect with friends to see their posts</p>
+                                    <div style="display: flex; gap: var(--spacing-sm); justify-content: center;">
+                                        <button class="btn btn-primary" onclick="showCreatePostPage()">Create Post</button>
+                                        <button class="btn btn-secondary" onclick="showFriends()">Add Friends</button>
                                     </div>
                                 </div>
                             </div>

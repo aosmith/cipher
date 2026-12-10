@@ -1,5 +1,39 @@
 # Cipher Release Changelog
 
+## v0.4.0 - 2026-12-11
+
+### Connection Reliability
+
+This release fixes the reconnect failures seen during two-device beta testing on Android
+(airplane-mode toggles, app suspend/resume, network switches).
+
+- Friends added via QR code stored an empty relay address, so the device-discovery loop
+  skipped them forever and they never reconnected after a network change. The discovery
+  and friend-join paths now dial the bare NodeId and let iroh resolve the address through
+  DHT/DNS, only using the stored relay when it is a valid address.
+- `recover()` was rebuilt to be cancellation-safe: all background loops restart before the
+  first await. Previously a 10s command timeout landing between the stop and restart phase
+  left every loop dead while health checks still reported a healthy connection.
+- Resume from suspend on Android now actually recovers the P2P connection. The webview
+  emits `app-backgrounding` on focus loss (the frontend listener existed with no emitter),
+  and refocus or a browser online event forces an immediate `iroh_recover`, bypassing the
+  debounces. iroh cannot observe Android network switches on its own, so recovery is
+  driven from the app lifecycle.
+- Presence announcements publish directly to the gossip topic instead of entering the
+  500-row pending outbox, so presence can no longer be starved or evicted by content
+  backpressure.
+- Health reporting now gates on home-relay status and known peers, and the feed escalates
+  recovery when the last broadcast is more than 300s stale.
+
+### Cleanup
+
+- Removed dead subscription machinery: `subscribe_with_bootstrap`, `unsubscribe_topic`,
+  `ensure_global_topic_subscribed` and the pending-subscription queue.
+- Pinned `@tauri-apps/plugin-barcode-scanner` to 2.4.0; the caret range let npm install
+  2.5.3, which the Tauri CLI rejects with a hard version-mismatch error.
+- Restored `capabilities/mobile-capability.json` so Android/iOS builds keep the
+  barcode-scanner permissions needed for QR pairing.
+
 ## v0.19.0 - 2025-10-14
 
 ### Major Security Hardening Release
