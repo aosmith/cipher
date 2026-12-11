@@ -9,7 +9,7 @@ const Navbar = {
                 <div class="nav-header">
                     <!-- Left side: Brand -->
                     <div class="nav-left">
-                        <div class="nav-brand" id="navBrand" onclick="Navbar.goToFeed()" style="cursor: pointer;">🔐<span class="brand-text"> Cipher</span></div>
+                        <div class="nav-brand" id="navBrand" onclick="Navbar.goToFeed()" style="cursor: pointer;"><img class="nav-brand-icon" src="img/cipher-lock.svg" alt="" aria-hidden="true"><span class="brand-text"> Cipher</span></div>
                     </div>
                     <!-- Right side controls -->
                     <div class="nav-controls">

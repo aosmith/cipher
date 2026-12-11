@@ -54,10 +54,13 @@ impl Database {
 }
 
 // Module declarations
+mod authored;
+pub use authored::is_authorship_rejection;
 mod communities;
 pub mod crypto;
 mod devices;
 mod friends;
+pub use friends::{FriendHandshakeOutcome, FriendHandshakePeer};
 mod media;
 mod messaging;
 mod notifications;

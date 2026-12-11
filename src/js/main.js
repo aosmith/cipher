@@ -108,8 +108,9 @@ const Utils = {
 
     // One <span> for a relative timestamp: rendered label plus the raw epoch it
     // was derived from, so refreshRelativeTimes can recompute it as time passes.
-    timeLabel(createdAt, extraAttr) {
-        const d = new Date(createdAt);
+    // `when` is an author's posted_at (unix ms) or any Date-parsable value.
+    timeLabel(when, extraAttr) {
+        const d = new Date(when);
         if (isNaN(d.getTime())) return `<span${extraAttr ? ' ' + extraAttr : ''}></span>`;
         return `<span data-ts="${d.getTime()}" title="${Utils.escapeHtml(d.toLocaleString())}"${extraAttr ? ' ' + extraAttr : ''}>${Utils.escapeHtml(PostInteractions.formatTimeAgo(d))}</span>`;
     },
@@ -606,6 +607,11 @@ async function showDashboard() {
     loadPosts();
     console.log('[DASHBOARD] About to call showFeed');
     showFeed();
+    // Prompt if cipher.social lists a newer version (at most one check a day;
+    // never blocks the dashboard)
+    if (typeof UpdateCheck !== 'undefined') {
+        UpdateCheck.run();
+    }
     console.log('[DASHBOARD] showDashboard complete');
 }
 
@@ -1753,7 +1759,7 @@ const PostInteractions = {
             <div class="comment" data-comment-id="${safeCommentId}" style="margin-left: ${Number(comment.depth || 0) * 20}px">
                 <div class="comment-header">
                     <span class="comment-author">${Utils.escapeHtml(displayName)}</span>
-                    ${Utils.timeLabel(comment.createdAt, 'class="comment-time"')}
+                    ${Utils.timeLabel(comment.postedAt, 'class="comment-time"')}
                 </div>
                 <div class="comment-content">${Utils.escapeHtml(comment.content)}</div>
                 <div class="comment-actions">
@@ -2391,7 +2397,7 @@ const RecentContacts = {
             const contactMap = new Map();
             for (const msg of messages) {
                 const contactId = msg.senderId === currentUser.id ? msg.recipientId : msg.senderId;
-                const msgTime = new Date(msg.createdAt).getTime();
+                const msgTime = new Date(msg.postedAt).getTime();
 
                 if (!contactMap.has(contactId) || contactMap.get(contactId).time < msgTime) {
                     contactMap.set(contactId, { id: contactId, time: msgTime });
@@ -2514,7 +2520,7 @@ async function loadPosts() {
                             ${Utils.avatar(post.displayName || '?', 'post-avatar')}
                             <div class="post-id">
                                 <span class="post-author">${Utils.escapeHtml(post.displayName || 'Unknown User')}</span>
-                                ${Utils.timeLabel(post.createdAt, 'class="post-time"')}
+                                ${Utils.timeLabel(post.postedAt, 'class="post-time"')}
                             </div>
                         </div>
                         ${post.userId === currentUser?.id ? `
@@ -2633,13 +2639,13 @@ async function loadMessages() {
             }));
 
             // Sort messages oldest first (newest at bottom like chat apps)
-            const allMessages = messagesWithReactions.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+            const allMessages = messagesWithReactions.sort((a, b) => a.postedAt - b.postedAt);
 
             messagesContainer.innerHTML = allMessages.map(message => {
                 const isSent = message.senderId === currentUser.id;
                 const bubbleClass = isSent ? 'sent' : 'received';
                 const disappearInfo = message.disappearsAt ? getDisappearTimeRemaining(message.disappearsAt) : null;
-                const timeStr = new Date(message.createdAt).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
+                const timeStr = new Date(message.postedAt).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
                 const otherPerson = isSent ? getDisplayName(message.recipientId) : getDisplayName(message.senderId);
 
                 // otherPerson is a peer-supplied display name and message.id is a
@@ -2758,7 +2764,7 @@ async function viewThread(threadId) {
             <div class="thread-message">
                 <div class="post-meta">
                     ${Utils.escapeHtml(getDisplayName(message.senderId))}
-                    • ${Utils.timeLabel(message.createdAt)}
+                    • ${Utils.timeLabel(message.postedAt)}
                     ${message.encrypted ? ' • 🔒 Encrypted' : ''}
                 </div>
                 <div class="post-content">
@@ -3002,6 +3008,98 @@ document.addEventListener('click', function(event) {
     }
 });
 console.log('[MAIN.JS] Event delegation for friend request buttons initialized');
+
+// Press and hold (or right-click) an image to get a "Save image" menu. Android
+// WebViews fire `contextmenu` on a long press; iOS does not, so a touch timer
+// covers it too. The menu calls the same UI.saveImage the full-screen viewer's
+// Save button uses. Lifting the finger that opened the menu produces a click -
+// which would open the viewer, or land on the menu's backdrop and close it -
+// so exactly that one click is swallowed.
+const ImageActions = {
+    HOLD_MS: 500,
+    MOVE_TOLERANCE_PX: 10,
+    SELECTOR: 'img[data-image-viewer], img.image-viewer-img',
+    holdTimer: null,
+    holdStart: null,
+    swallowNextClick: false,
+
+    init() {
+        document.addEventListener('contextmenu', (event) => {
+            const img = event.target.closest && event.target.closest(this.SELECTOR);
+            if (!img) return;
+            event.preventDefault();
+            this.open(img.src);
+        });
+
+        document.addEventListener('touchstart', (event) => {
+            const img = event.target.closest && event.target.closest(this.SELECTOR);
+            if (!img || event.touches.length !== 1) return;
+            const touch = event.touches[0];
+            this.holdStart = { x: touch.clientX, y: touch.clientY };
+            clearTimeout(this.holdTimer);
+            this.holdTimer = setTimeout(() => this.open(img.src), this.HOLD_MS);
+        }, { passive: true });
+
+        document.addEventListener('touchmove', (event) => {
+            if (!this.holdStart || !event.touches.length) return;
+            const touch = event.touches[0];
+            const moved = Math.hypot(touch.clientX - this.holdStart.x, touch.clientY - this.holdStart.y);
+            if (moved > this.MOVE_TOLERANCE_PX) this.cancelHold(); // scrolling, not holding
+        }, { passive: true });
+
+        document.addEventListener('touchend', () => this.cancelHold(), { passive: true });
+        document.addEventListener('touchcancel', () => this.cancelHold(), { passive: true });
+
+        // A new press (finger or mouse) is a new gesture: its click is real
+        document.addEventListener('pointerdown', () => {
+            this.swallowNextClick = false;
+        }, true);
+
+        // Capture phase: runs before the viewer delegation and the menu's
+        // own handlers
+        document.addEventListener('click', (event) => {
+            if (this.swallowNextClick) {
+                this.swallowNextClick = false;
+                event.preventDefault();
+                event.stopPropagation();
+            }
+        }, true);
+    },
+
+    cancelHold() {
+        clearTimeout(this.holdTimer);
+        this.holdTimer = null;
+        this.holdStart = null;
+    },
+
+    open(src) {
+        this.cancelHold();
+        this.swallowNextClick = true;
+        // contextmenu and the touch timer can both fire for one long press
+        if (document.getElementById('imageActionSheet') || !Utils.isSafeImageSrc(src)) return;
+
+        const sheet = document.createElement('div');
+        sheet.id = 'imageActionSheet';
+        sheet.className = 'image-action-sheet';
+        // Static markup only; src is never put into HTML
+        sheet.innerHTML = `
+            <div class="image-action-backdrop"></div>
+            <div class="image-action-panel" role="menu">
+                <button class="image-action-save" role="menuitem">💾 Save image</button>
+                <button class="image-action-cancel" role="menuitem">Cancel</button>
+            </div>
+        `;
+        const close = () => sheet.remove();
+        sheet.querySelector('.image-action-backdrop').addEventListener('click', close);
+        sheet.querySelector('.image-action-cancel').addEventListener('click', close);
+        sheet.querySelector('.image-action-save').addEventListener('click', () => {
+            close();
+            UI.saveImage(src);
+        });
+        document.body.appendChild(sheet);
+    }
+};
+ImageActions.init();
 
 // Event delegation for every control that carries peer-controlled data.
 // Rendering these as inline onclick="fn('${value}')" meant a display name,
@@ -3258,7 +3356,7 @@ function setupTauriEventListeners() {
     // Downloads ALL blobs BEFORE saving post - ensures post only shows when complete
     listen('sealed-post-received', async (event) => {
         console.log('[EVENT] Sealed post received');
-        const { post_id, user_id, public_key, node_id, content, timestamp, blob_refs, is_backfill } = event.payload;
+        const { post_id, user_id, public_key, node_id, content, authorship, blob_refs, is_backfill } = event.payload;
 
         try {
             // Step 1: Download ALL blobs first (before saving post), retrying
@@ -3298,6 +3396,7 @@ function setupTauriEventListeners() {
                 postId: post_id,
                 userId: user_id,
                 content: content,
+                authorship: authorship,
                 attachments: null
             });
             console.log('[EVENT] Sealed post saved:', savedPost.id);
@@ -3632,7 +3731,7 @@ async function sendMessage() {
             // Step 2: Deliver over the P2P transport. The sealed envelope does
             // its own E2E encryption, so it takes the plaintext content.
             const friend = allFriends.find(f => f.id === recipient.id);
-            const deliver = () => P2P.sendMessage(recipient.id, friend?.publicKey || '', content);
+            const deliver = () => P2P.sendMessage(savedMessage.id, recipient.id, friend?.publicKey || '', content);
             try {
                 await deliver();
                 return { delivered: true };
@@ -5366,7 +5465,7 @@ async function loadCommunityFeed(communityId) {
                         ${Utils.avatar(post.displayName || '?', 'post-avatar')}
                         <div class="post-id">
                             <span class="post-author">${Utils.escapeHtml(post.displayName || 'Unknown')}</span>
-                            ${Utils.timeLabel(post.createdAt, 'class="post-time"')}
+                            ${Utils.timeLabel(post.postedAt, 'class="post-time"')}
                         </div>
                     </div>
                 </div>
@@ -5668,6 +5767,24 @@ if (typeof window.__TAURI__ !== 'undefined') {
 
         // Refresh reactions display for this post
         PostInteractions.refreshReactions(postId);
+    });
+
+    // The backend created an alert (e.g. a friend reacted to one of our
+    // posts): bump the bell's badge and show it briefly. The alert stays in
+    // the notification list until read.
+    window.__TAURI__.event.listen('notification-created', async (event) => {
+        const { title } = event.payload || {};
+        if (typeof UI !== 'undefined' && UI.showToast && title) {
+            UI.showToast(title, 'info', 4000);
+        }
+        if (typeof Navbar !== 'undefined' && currentUser) {
+            try {
+                const count = await TauriAPI.invoke('get_unread_notification_count', { userId: currentUser.id });
+                Navbar.updateBadge(count);
+            } catch (error) {
+                console.warn('[NOTIFY] Failed to refresh badge:', error);
+            }
+        }
     });
 }
 

@@ -125,6 +125,7 @@ fn main() {
             share_post,
             get_shared_post,
             get_post_shares,
+            get_app_version,
             // Notifications
             create_notification,
             get_notifications,

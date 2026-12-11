@@ -524,30 +524,123 @@ impl Database {
         Ok(count > 0)
     }
 
-    /// True if there is a PENDING friend request between the two users that WE
-    /// initiated (`user_id` is `initiated_by`).
+    /// Record an incoming FriendRequest from `peer` and report what changed.
     ///
-    /// SECURITY: a FriendAccepted is only meaningful as the second half of a
-    /// handshake we started. Without this check any peer holding our published
-    /// X25519 invite key could seal us an unsolicited FriendAccepted and be
-    /// promoted straight to an accepted friend - which is friend-level read
-    /// access to posts, comments, reactions and DMs. Incoming pending requests
-    /// (initiated by THEM) also must not be self-accepted this way: only the
-    /// local user tapping "accept" may do that.
-    pub fn has_locally_initiated_pending_request(
+    /// Peers re-send a pending FriendRequest on every presence announcement
+    /// (in case we lost it), so the same request arrives over and over. Only a
+    /// real state change may surface in the UI; a repeat returns `Unchanged`.
+    pub fn apply_incoming_friend_request(
         &self,
-        user_id: SqliteUuid,
-        friend_user_id: SqliteUuid,
-    ) -> SqliteResult<bool> {
-        let conn = self.conn.lock().unwrap();
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM p2p_connections
-             WHERE ((user_id = ?1 AND friend_user_id = ?2) OR (user_id = ?2 AND friend_user_id = ?1))
-             AND status = 'pending' AND initiated_by = ?1",
-            params![user_id, friend_user_id],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
+        local_user_id: SqliteUuid,
+        peer: &FriendHandshakePeer,
+    ) -> SqliteResult<FriendHandshakeOutcome> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Utc::now().to_rfc3339();
+        let friend_user_id = upsert_handshake_peer(&conn, peer, &now)?;
+
+        let existing: Option<(String, SqliteUuid)> = conn
+            .query_row(
+                "SELECT status, initiated_by FROM p2p_connections
+                 WHERE (user_id = ?1 AND friend_user_id = ?2) OR (user_id = ?2 AND friend_user_id = ?1)",
+                params![local_user_id, friend_user_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        match existing {
+            // We already sent THEM a request and now they sent us one: the
+            // requests crossed (e.g. both people scanned each other's invite).
+            Some((status, initiated_by))
+                if status == "pending" && initiated_by == local_user_id =>
+            {
+                conn.execute(
+                    "UPDATE p2p_connections SET status = 'accepted', iroh_node_id = ?1, friend_relay_url = ?2, updated_at = ?3
+                     WHERE (user_id = ?4 AND friend_user_id = ?5) OR (user_id = ?5 AND friend_user_id = ?4)",
+                    params![&peer.node_id, &peer.relay_url, &now, local_user_id, friend_user_id],
+                )?;
+                Ok(FriendHandshakeOutcome::NewlyAccepted)
+            }
+            // Already friends, yet they are asking again: they lost their
+            // copy of the friendship (restored from their recovery phrase, or
+            // reinstalled). We already agreed to it, so the caller re-confirms
+            // with a FriendAccepted. Their old rotating pre-key died with that
+            // install: forget it so we seal to their identity key - which the
+            // recovery phrase restores - until they announce a fresh one.
+            // prekey_updated_at is kept, so a replayed OLD announcement still
+            // can't reinstall a dead key.
+            Some((status, _)) if status == "accepted" => {
+                update_handshake_peer_address(&conn, local_user_id, friend_user_id, peer, &now)?;
+                conn.execute(
+                    "UPDATE users SET prekey_public = NULL WHERE id = ?1",
+                    params![friend_user_id],
+                )?;
+                Ok(FriendHandshakeOutcome::AlreadyFriends)
+            }
+            // Their request is already waiting for the local user: a re-send.
+            // Keep their address fresh, change nothing else.
+            Some(_) => {
+                update_handshake_peer_address(&conn, local_user_id, friend_user_id, peer, &now)?;
+                Ok(FriendHandshakeOutcome::Unchanged)
+            }
+            None => {
+                insert_incoming_request(&conn, local_user_id, friend_user_id, peer, &now)?;
+                Ok(FriendHandshakeOutcome::NewIncomingRequest)
+            }
+        }
+    }
+
+    /// Record a FriendAccepted from `peer` and report what changed.
+    ///
+    /// The accepting side re-sends FriendAccepted on every presence cycle so a
+    /// lost one still lands; without this distinction every re-send showed the
+    /// "Friend request accepted" toast again. Only promoting our own pending
+    /// request returns `NewlyAccepted`.
+    ///
+    /// SECURITY: we only flip to 'accepted' a pending row WE initiated
+    /// (see `locally_initiated_pending`); an incoming pending,
+    /// rejected or blocked row is never promoted, and an unsolicited
+    /// acceptance becomes an incoming request for the local user to approve.
+    pub fn apply_friend_accepted(
+        &self,
+        local_user_id: SqliteUuid,
+        peer: &FriendHandshakePeer,
+    ) -> SqliteResult<FriendHandshakeOutcome> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Utc::now().to_rfc3339();
+        let friend_user_id = upsert_handshake_peer(&conn, peer, &now)?;
+
+        if locally_initiated_pending(&conn, local_user_id, friend_user_id)? {
+            // The initiated_by clause keeps an INCOMING pending request (one
+            // they sent us) from being self-accepted by the sender.
+            let promoted = conn.execute(
+                "UPDATE p2p_connections SET status = 'accepted', updated_at = ?1, iroh_node_id = ?4, friend_relay_url = ?5
+                 WHERE ((user_id = ?2 AND friend_user_id = ?3) OR (user_id = ?3 AND friend_user_id = ?2))
+                   AND status = 'pending' AND initiated_by = ?2",
+                params![&now, local_user_id, friend_user_id, &peer.node_id, &peer.relay_url],
+            )?;
+            if promoted > 0 {
+                return Ok(FriendHandshakeOutcome::NewlyAccepted);
+            }
+        }
+
+        let has_connection: bool = conn
+            .query_row(
+                "SELECT 1 FROM p2p_connections
+                 WHERE (user_id = ?1 AND friend_user_id = ?2) OR (user_id = ?2 AND friend_user_id = ?1)",
+                params![local_user_id, friend_user_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+
+        if has_connection {
+            // Already accepted (a re-send), or a row we must not promote.
+            update_handshake_peer_address(&conn, local_user_id, friend_user_id, peer, &now)?;
+            Ok(FriendHandshakeOutcome::Unchanged)
+        } else {
+            insert_incoming_request(&conn, local_user_id, friend_user_id, peer, &now)?;
+            Ok(FriendHandshakeOutcome::NewIncomingRequest)
+        }
     }
 
     /// The key a message to `friend_user_id` should be sealed to: their fresh
@@ -856,4 +949,115 @@ impl Database {
 
         Ok(result)
     }
+}
+
+/// The sender of a FriendRequest / FriendAccepted, as carried in the message.
+#[derive(Debug, Clone)]
+pub struct FriendHandshakePeer {
+    pub public_key: String,
+    /// May be empty for old clients.
+    pub encryption_public_key: String,
+    pub display_name: String,
+    pub node_id: String,
+    pub relay_url: String,
+}
+
+/// What a received FriendRequest / FriendAccepted actually changed. Callers
+/// surface UI events only for real changes, never for `Unchanged` re-sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FriendHandshakeOutcome {
+    /// A friendship that did not exist before is now accepted.
+    NewlyAccepted,
+    /// A new incoming request is now waiting for the local user's approval.
+    NewIncomingRequest,
+    /// A FriendRequest from someone we are already friends with: they lost
+    /// their state (e.g. restored from their recovery phrase). Nothing to show;
+    /// the caller replies with FriendAccepted so they get the friendship back.
+    AlreadyFriends,
+    /// Nothing changed apart from the peer's stored address/profile.
+    Unchanged,
+}
+
+/// Create or refresh the peer's user row and return their user id, which is
+/// always derived from their public key (never trusted from the message).
+fn upsert_handshake_peer(
+    conn: &rusqlite::Connection,
+    peer: &FriendHandshakePeer,
+    now: &str,
+) -> SqliteResult<SqliteUuid> {
+    let friend_user_id = SqliteUuid::from_public_key(&peer.public_key);
+    let enc_key = (!peer.encryption_public_key.is_empty()).then_some(&peer.encryption_public_key);
+    conn.execute(
+        "INSERT INTO users (id, display_name, public_key, encryption_public_key, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+         ON CONFLICT(public_key) DO UPDATE SET
+            display_name = excluded.display_name,
+            encryption_public_key = COALESCE(excluded.encryption_public_key, encryption_public_key),
+            updated_at = excluded.updated_at",
+        params![friend_user_id, &peer.display_name, &peer.public_key, enc_key, now],
+    )?;
+    Ok(friend_user_id)
+}
+
+/// True if there is a PENDING friend request between the two users that WE
+/// initiated (`user_id` is `initiated_by`).
+///
+/// SECURITY: a FriendAccepted is only meaningful as the second half of a
+/// handshake we started. Without this check any peer holding our published
+/// X25519 invite key could seal us an unsolicited FriendAccepted and be
+/// promoted straight to an accepted friend - which is friend-level read
+/// access to posts, comments, reactions and DMs. Incoming pending requests
+/// (initiated by THEM) also must not be self-accepted this way: only the
+/// local user tapping "accept" may do that.
+fn locally_initiated_pending(
+    conn: &rusqlite::Connection,
+    user_id: SqliteUuid,
+    friend_user_id: SqliteUuid,
+) -> SqliteResult<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM p2p_connections
+         WHERE ((user_id = ?1 AND friend_user_id = ?2) OR (user_id = ?2 AND friend_user_id = ?1))
+         AND status = 'pending' AND initiated_by = ?1",
+        params![user_id, friend_user_id],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+fn update_handshake_peer_address(
+    conn: &rusqlite::Connection,
+    local_user_id: SqliteUuid,
+    friend_user_id: SqliteUuid,
+    peer: &FriendHandshakePeer,
+    now: &str,
+) -> SqliteResult<()> {
+    conn.execute(
+        "UPDATE p2p_connections SET iroh_node_id = ?1, friend_relay_url = ?2, updated_at = ?3
+         WHERE (user_id = ?4 AND friend_user_id = ?5) OR (user_id = ?5 AND friend_user_id = ?4)",
+        params![
+            &peer.node_id,
+            &peer.relay_url,
+            now,
+            local_user_id,
+            friend_user_id
+        ],
+    )?;
+    Ok(())
+}
+
+/// Insert a pending request initiated by the peer. user_id is ALWAYS the local
+/// user; initiated_by records that THEY sent it.
+fn insert_incoming_request(
+    conn: &rusqlite::Connection,
+    local_user_id: SqliteUuid,
+    friend_user_id: SqliteUuid,
+    peer: &FriendHandshakePeer,
+    now: &str,
+) -> SqliteResult<()> {
+    conn.execute(
+        "INSERT INTO p2p_connections (id, user_id, friend_user_id, status, initiated_by, iroh_node_id, friend_relay_url, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'pending', ?3, ?4, ?5, ?6, ?6)",
+        params![SqliteUuid::new(), local_user_id, friend_user_id, &peer.node_id, &peer.relay_url, now],
+    )?;
+    Ok(())
 }

@@ -477,10 +477,12 @@ pub async fn publish_community_post(
         &sender_pub_key,
         &community_id.to_string(),
         &community.name,
+        &post.id.to_string(),
         &post.content,
         &node_id,
         &blob_refs,
         show_in_main_feed,
+        post.posted_at,
         &member_keys,
         &sender_priv_key,
     )?;

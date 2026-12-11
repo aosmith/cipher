@@ -2,9 +2,23 @@
 // get_sync_data already has coverage; these focus on apply_sync_data's
 // timestamp-based conflict resolution, sync timestamps, and sync status.
 
+use app::crypto::{Authored, Authorship};
 use app::database::sync::{CommentSync, FriendSync, ReactionSync, SyncData};
 use app::{Database, Message, Post};
 use tempfile::TempDir;
+
+/// Our other device sends rows exactly as the author signed them; sign them
+/// here with the test user's identity key.
+fn sign(author: &app::User, posted_at: i64, item: &Authored) -> String {
+    Authorship::sign(
+        author.private_key.as_deref().unwrap(),
+        author.public_key.as_deref().unwrap(),
+        posted_at,
+        item,
+    )
+    .unwrap()
+    .signature
+}
 
 fn db_with_user(name: &str) -> (Database, app::User, String) {
     let temp_dir = TempDir::new().unwrap();
@@ -17,21 +31,27 @@ fn db_with_user(name: &str) -> (Database, app::User, String) {
     (db, user, device_id)
 }
 
-fn make_post(
-    id: app::SqliteUuid,
-    user_id: app::SqliteUuid,
-    content: &str,
-    updated_at: &str,
-) -> Post {
+fn make_post(id: app::SqliteUuid, author: &app::User, content: &str, updated_at: &str) -> Post {
+    let posted_at = 1_700_000_000_000;
+    let author_signature = sign(
+        author,
+        posted_at,
+        &Authored::Post {
+            post_id: &id.to_string(),
+            content,
+        },
+    );
     Post {
         id,
-        user_id,
+        user_id: author.id,
         display_name: None,
         content: content.to_string(),
         encrypted: false,
         pinned: false,
         shared_post_id: None,
         share_comment: None,
+        posted_at,
+        author_signature: Some(author_signature),
         created_at: "2024-01-01T00:00:00+00:00".to_string(),
         updated_at: updated_at.to_string(),
     }
@@ -55,7 +75,7 @@ fn test_apply_sync_inserts_new_post() {
     let sync = SyncData {
         posts: vec![make_post(
             post_id,
-            alice.id,
+            &alice,
             "synced from another device",
             "2026-01-01T00:00:00+00:00",
         )],
@@ -72,6 +92,53 @@ fn test_apply_sync_inserts_new_post() {
 }
 
 #[test]
+fn test_apply_sync_skips_posts_the_author_did_not_sign() {
+    let (db, alice, _) = db_with_user("alice");
+    let mallory = db
+        .create_user_first_launch("mallory".to_string(), Database::generate_device_id())
+        .unwrap()
+        .0;
+
+    // A post attributed to Alice but signed by someone else, and one whose
+    // content was changed after Alice signed it: both are skipped, and the
+    // rest of the batch still applies.
+    let forged_id = app::SqliteUuid::new();
+    let mut forged = make_post(
+        forged_id,
+        &mallory,
+        "words put in alice's mouth",
+        "2026-01-01T00:00:00+00:00",
+    );
+    forged.user_id = alice.id;
+    let tampered_id = app::SqliteUuid::new();
+    let mut tampered = make_post(
+        tampered_id,
+        &alice,
+        "what alice wrote",
+        "2026-01-01T00:00:00+00:00",
+    );
+    tampered.content = "what alice did not write".to_string();
+    let good_id = app::SqliteUuid::new();
+    let good = make_post(good_id, &alice, "genuine", "2026-01-01T00:00:00+00:00");
+
+    db.apply_sync_data(&SyncData {
+        posts: vec![forged, tampered, good],
+        ..empty_sync()
+    })
+    .unwrap();
+
+    let ids: Vec<_> = db
+        .get_posts(alice.id)
+        .unwrap()
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    assert!(!ids.contains(&forged_id), "forged post must be skipped");
+    assert!(!ids.contains(&tampered_id), "tampered post must be skipped");
+    assert!(ids.contains(&good_id), "genuine post must still apply");
+}
+
+#[test]
 fn test_apply_sync_newer_post_wins() {
     let (db, alice, _) = db_with_user("alice");
     // Local post created "now" (2026).
@@ -81,7 +148,7 @@ fn test_apply_sync_newer_post_wins() {
     let sync = SyncData {
         posts: vec![make_post(
             local.id,
-            alice.id,
+            &alice,
             "edited on other device",
             "2099-01-01T00:00:00+00:00",
         )],
@@ -106,7 +173,7 @@ fn test_apply_sync_older_post_ignored() {
     let sync = SyncData {
         posts: vec![make_post(
             local.id,
-            alice.id,
+            &alice,
             "stale content",
             "2020-01-01T00:00:00+00:00",
         )],
@@ -135,6 +202,17 @@ fn test_apply_sync_comments() {
             user_id: alice.id,
             content: "synced comment".to_string(),
             parent_comment_id: None,
+            posted_at: 1_700_000_000_000,
+            author_signature: Some(sign(
+                &alice,
+                1_700_000_000_000,
+                &Authored::Comment {
+                    comment_id: &comment_id.to_string(),
+                    post_id: &post.id.to_string(),
+                    parent_comment_id: None,
+                    content: "synced comment",
+                },
+            )),
             created_at: "2026-01-01T00:00:00+00:00".to_string(),
             updated_at: "2026-01-01T00:00:00+00:00".to_string(),
         }],
@@ -158,6 +236,16 @@ fn test_apply_sync_reactions_idempotent() {
         post_id: post.id,
         user_id: alice.id,
         emoji: "👍".to_string(),
+        posted_at: 1_700_000_000_000,
+        author_signature: Some(sign(
+            &alice,
+            1_700_000_000_000,
+            &Authored::Reaction {
+                post_id: &post.id.to_string(),
+                emoji: "👍",
+                action: "add",
+            },
+        )),
         created_at: "2026-01-01T00:00:00+00:00".to_string(),
     };
     let sync = SyncData {
@@ -258,6 +346,8 @@ fn test_apply_sync_messages() {
             thread_id: None,
             disappear_after_seconds: None,
             disappears_at: None,
+            posted_at: 1_700_000_000_000,
+            author_signature: None,
             created_at: "2026-01-01T00:00:00+00:00".to_string(),
             updated_at: "2026-01-01T00:00:00+00:00".to_string(),
             edited_at: None,

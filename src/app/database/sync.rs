@@ -1,3 +1,4 @@
+use crate::app::crypto::Authored;
 use crate::app::types::{Message, Post, SqliteUuid};
 use crate::app::Database;
 use chrono::Utc;
@@ -99,6 +100,9 @@ pub struct CommentSync {
     pub user_id: SqliteUuid,
     pub content: String,
     pub parent_comment_id: Option<SqliteUuid>,
+    /// Author's signed posting time (unix ms) and signature - see Post
+    pub posted_at: i64,
+    pub author_signature: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -109,6 +113,9 @@ pub struct ReactionSync {
     pub post_id: SqliteUuid,
     pub user_id: SqliteUuid,
     pub emoji: String,
+    /// Author's signed posting time (unix ms) and signature - see Post
+    pub posted_at: i64,
+    pub author_signature: Option<String>,
     pub created_at: String,
 }
 
@@ -144,7 +151,7 @@ impl Database {
 
         // Get posts created/updated since the requester's watermark
         let mut post_stmt = conn.prepare(
-            "SELECT p.id, p.user_id, u.display_name, p.content, p.encrypted, p.pinned, p.shared_post_id, p.share_comment, p.created_at, p.updated_at
+            "SELECT p.id, p.user_id, u.display_name, p.content, p.encrypted, p.pinned, p.shared_post_id, p.share_comment, p.posted_at, p.author_signature, p.created_at, p.updated_at
              FROM posts p
              INNER JOIN users u ON p.user_id = u.id
              WHERE p.user_id = ?1 AND (p.updated_at > ?2 OR p.created_at > ?2)
@@ -162,6 +169,8 @@ impl Database {
                     pinned: row.get("pinned")?,
                     shared_post_id: row.get("shared_post_id")?,
                     share_comment: row.get("share_comment")?,
+                    posted_at: row.get("posted_at")?,
+                    author_signature: row.get("author_signature")?,
                     created_at: row.get("created_at")?,
                     updated_at: row.get("updated_at")?,
                 })
@@ -171,7 +180,7 @@ impl Database {
         // Get messages sent or received since last sync
         let mut message_stmt = conn.prepare(
             "SELECT id, sender_id, recipient_id, content, encrypted, signature, thread_id,
-                    disappear_after_seconds, disappears_at, created_at, updated_at
+                    disappear_after_seconds, disappears_at, posted_at, author_signature, created_at, updated_at
              FROM messages
              WHERE (sender_id = ?1 OR recipient_id = ?1) AND (updated_at > ?2 OR created_at > ?2)
              ORDER BY updated_at ASC",
@@ -189,6 +198,8 @@ impl Database {
                     thread_id: row.get("thread_id")?,
                     disappear_after_seconds: row.get("disappear_after_seconds")?,
                     disappears_at: row.get("disappears_at")?,
+                    posted_at: row.get("posted_at")?,
+                    author_signature: row.get("author_signature")?,
                     created_at: row.get("created_at")?,
                     updated_at: row.get("updated_at")?,
                     edited_at: None,
@@ -221,7 +232,7 @@ impl Database {
         // Get comments created/updated since last sync (on user's posts or by user)
         let last_comment_sync = since_rfc3339;
         let mut comment_stmt = conn.prepare(
-            "SELECT c.id, c.post_id, c.user_id, c.content, c.parent_comment_id, c.created_at, c.updated_at
+            "SELECT c.id, c.post_id, c.user_id, c.content, c.parent_comment_id, c.posted_at, c.author_signature, c.created_at, c.updated_at
              FROM post_comments c
              INNER JOIN posts p ON c.post_id = p.id
              WHERE (c.user_id = ?1 OR p.user_id = ?1) AND (c.updated_at > ?2 OR c.created_at > ?2)
@@ -236,6 +247,8 @@ impl Database {
                     user_id: row.get("user_id")?,
                     content: row.get("content")?,
                     parent_comment_id: row.get("parent_comment_id")?,
+                    posted_at: row.get("posted_at")?,
+                    author_signature: row.get("author_signature")?,
                     created_at: row.get("created_at")?,
                     updated_at: row.get("updated_at")?,
                 })
@@ -245,7 +258,7 @@ impl Database {
         // Get reactions created since last sync (on user's posts or by user)
         let last_reaction_sync = since_rfc3339;
         let mut reaction_stmt = conn.prepare(
-            "SELECT r.id, r.post_id, r.user_id, r.emoji, r.created_at
+            "SELECT r.id, r.post_id, r.user_id, r.emoji, r.posted_at, r.author_signature, r.created_at
              FROM post_reactions r
              INNER JOIN posts p ON r.post_id = p.id
              WHERE (r.user_id = ?1 OR p.user_id = ?1) AND r.created_at > ?2
@@ -259,6 +272,8 @@ impl Database {
                     post_id: row.get("post_id")?,
                     user_id: row.get("user_id")?,
                     emoji: row.get("emoji")?,
+                    posted_at: row.get("posted_at")?,
+                    author_signature: row.get("author_signature")?,
                     created_at: row.get("created_at")?,
                 })
             })?
@@ -282,6 +297,23 @@ impl Database {
 
         // Insert or update posts - only if incoming data is newer or doesn't exist
         for post in &sync_data.posts {
+            let item = Authored::Post {
+                post_id: &post.id.to_string(),
+                content: &post.content,
+            };
+            if !author_signature_verifies(
+                &tx,
+                post.user_id,
+                post.posted_at,
+                post.author_signature.as_deref(),
+                &item,
+            )? {
+                println!(
+                    "[SYNC] Skipping post {}: author signature does not verify",
+                    post.id
+                );
+                continue;
+            }
             // Check if post exists and get its updated_at timestamp
             let existing_updated_at: Option<String> = tx
                 .query_row(
@@ -296,8 +328,8 @@ impl Database {
                 || existing_updated_at.as_ref().unwrap() < &post.updated_at
             {
                 tx.execute(
-                    "INSERT OR REPLACE INTO posts (id, user_id, content, encrypted, pinned, shared_post_id, share_comment, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT OR REPLACE INTO posts (id, user_id, content, encrypted, pinned, shared_post_id, share_comment, posted_at, author_signature, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         post.id,
                         post.user_id,
@@ -306,6 +338,8 @@ impl Database {
                         post.pinned,
                         post.shared_post_id,
                         post.share_comment,
+                        post.posted_at,
+                        post.author_signature,
                         post.created_at,
                         post.updated_at,
                     ],
@@ -313,7 +347,11 @@ impl Database {
             }
         }
 
-        // Insert or update messages - only if incoming data is newer or doesn't exist
+        // Insert or update messages - only if incoming data is newer or doesn't exist.
+        // Messages travel as at-rest ciphertext, so their author signature
+        // (over the plaintext) is carried as-is rather than re-verified here;
+        // this data comes only from our own devices (sealed to our own key and
+        // signed by our own identity).
         for message in &sync_data.messages {
             let existing_updated_at: Option<String> = tx
                 .query_row(
@@ -329,8 +367,8 @@ impl Database {
                 tx.execute(
                     "INSERT OR REPLACE INTO messages
                      (id, sender_id, recipient_id, content, encrypted, signature, thread_id,
-                      disappear_after_seconds, disappears_at, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                      disappear_after_seconds, disappears_at, posted_at, author_signature, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         message.id,
                         message.sender_id,
@@ -341,6 +379,8 @@ impl Database {
                         message.thread_id,
                         message.disappear_after_seconds,
                         message.disappears_at,
+                        message.posted_at,
+                        message.author_signature,
                         message.created_at,
                         message.updated_at,
                     ],
@@ -380,6 +420,26 @@ impl Database {
 
         // Insert or update comments - only if incoming data is newer or doesn't exist
         for comment in &sync_data.comments {
+            let parent = comment.parent_comment_id.map(|id| id.to_string());
+            let item = Authored::Comment {
+                comment_id: &comment.id.to_string(),
+                post_id: &comment.post_id.to_string(),
+                parent_comment_id: parent.as_deref(),
+                content: &comment.content,
+            };
+            if !author_signature_verifies(
+                &tx,
+                comment.user_id,
+                comment.posted_at,
+                comment.author_signature.as_deref(),
+                &item,
+            )? {
+                println!(
+                    "[SYNC] Skipping comment {}: author signature does not verify",
+                    comment.id
+                );
+                continue;
+            }
             let existing_updated_at: Option<String> = tx
                 .query_row(
                     "SELECT updated_at FROM post_comments WHERE id = ?1",
@@ -393,14 +453,16 @@ impl Database {
             {
                 tx.execute(
                     "INSERT OR REPLACE INTO post_comments
-                     (id, post_id, user_id, content, parent_comment_id, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                     (id, post_id, user_id, content, parent_comment_id, posted_at, author_signature, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         comment.id,
                         comment.post_id,
                         comment.user_id,
                         comment.content,
                         comment.parent_comment_id,
+                        comment.posted_at,
+                        comment.author_signature,
                         comment.created_at,
                         comment.updated_at,
                     ],
@@ -410,15 +472,35 @@ impl Database {
 
         // Insert reactions - use INSERT OR IGNORE since reactions don't have updated_at
         for reaction in &sync_data.reactions {
+            let item = Authored::Reaction {
+                post_id: &reaction.post_id.to_string(),
+                emoji: &reaction.emoji,
+                action: "add",
+            };
+            if !author_signature_verifies(
+                &tx,
+                reaction.user_id,
+                reaction.posted_at,
+                reaction.author_signature.as_deref(),
+                &item,
+            )? {
+                println!(
+                    "[SYNC] Skipping reaction on {}: author signature does not verify",
+                    reaction.post_id
+                );
+                continue;
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO post_reactions
-                 (id, post_id, user_id, emoji, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 (id, post_id, user_id, emoji, posted_at, author_signature, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     reaction.id,
                     reaction.post_id,
                     reaction.user_id,
                     reaction.emoji,
+                    reaction.posted_at,
+                    reaction.author_signature,
                     reaction.created_at,
                 ],
             )?;
@@ -542,4 +624,29 @@ impl Database {
         }
         Ok(inserted > 0)
     }
+}
+
+/// True if `signature` is the author's valid signature over `item`, checked
+/// against the identity key THIS device holds for `author_id`. An unknown
+/// author or a missing/invalid signature is false: the row is skipped rather
+/// than failing the whole sync transaction.
+fn author_signature_verifies(
+    conn: &rusqlite::Connection,
+    author_id: SqliteUuid,
+    posted_at: i64,
+    signature: Option<&str>,
+    item: &Authored,
+) -> SqliteResult<bool> {
+    let (Some(signature), Some(author_key)) = (
+        signature,
+        super::authored::known_public_key(conn, author_id)?,
+    ) else {
+        return Ok(false);
+    };
+    Ok(crate::app::crypto::verify_authored(
+        &author_key,
+        posted_at,
+        item,
+        signature,
+    ))
 }

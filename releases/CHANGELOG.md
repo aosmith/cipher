@@ -1,5 +1,44 @@
 # Cipher Release Changelog
 
+## v0.4.3 - 2026-12-12
+
+Wire and schema changes: this version cannot exchange posts, comments,
+reactions or messages with earlier versions. Everyone should update.
+
+### Signed content and author timestamps
+
+- Every post, community post, comment, reaction and direct message is signed by
+  its author before it leaves their device, over its content, ids and
+  `posted_at` (the author's clock). Receivers verify the signature against the
+  identity key they already hold for that person and drop anything that fails;
+  nobody can alter, forge, back-date or retract someone else's content.
+- Times shown and sort order now use the author's signed `posted_at` instead of
+  when a device happened to receive the item. Catch-up re-sends keep the
+  original time (they previously showed up as "just now").
+
+### Restore from your recovery phrase
+
+- Re-adding friends works: a friend who still has you answers your new request
+  automatically, and stops encrypting to the key your old install lost.
+- Your content comes back: friends hand back your posts, comments, reactions and
+  your conversations with them, each verified against your own key. The same
+  mechanism keeps your devices in step through your friends.
+
+### Friends and notifications
+
+- Fixed "Friend request accepted" / "New friend request" pop-ups repeating
+  forever (re-sent handshakes, and crossed requests when two people scan each
+  other).
+- You now get a notification when a friend reacts to one of your posts.
+
+### App
+
+- Update check: once a day the app checks cipher.social for a newer version and
+  offers a download.
+- Press and hold (or right-click) an image to save it.
+- Fixed a dark bar above the bottom tabs in landscape (and on desktop).
+- The green padlock icon replaces the lock emoji in the top bar.
+
 ## v0.4.2 - 2026-12-11
 
 ### UI

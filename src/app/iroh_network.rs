@@ -2333,11 +2333,7 @@ impl IrohNetwork {
                         // crash) permanently discarded the envelope, because
                         // gossip redelivery was deduped from then on.
                         match self
-                            .handle_content_payload(
-                                sender_public_key,
-                                envelope.timestamp,
-                                decrypted.payload,
-                            )
+                            .handle_content_payload(sender_public_key, decrypted.payload)
                             .await
                         {
                             Ok(()) => {
@@ -2412,6 +2408,36 @@ impl IrohNetwork {
         }
     }
 
+    /// Whether to accept an authored item (post, comment, reaction, DM)
+    /// handed to us by `sender_public_key`. The author's signature must
+    /// verify, and the sender must be the author - or, for OUR OWN content,
+    /// a friend handing it back while we restore. Nobody else may relay a
+    /// third party's content. Storage re-checks the signature against the
+    /// identity key we hold for the author.
+    fn accepts_authored(
+        &self,
+        sender_public_key: &str,
+        authorship: &super::crypto::Authorship,
+        item: &super::crypto::Authored,
+    ) -> bool {
+        let author = authorship.author_public_key.as_str();
+        if author != sender_public_key && author != self.public_key {
+            println!(
+                "[IROH] Dropping content from {}: authored by a third party",
+                sender_public_key
+            );
+            return false;
+        }
+        if !authorship.verifies(item) {
+            println!(
+                "[IROH] Dropping content from {}: invalid author signature",
+                sender_public_key
+            );
+            return false;
+        }
+        true
+    }
+
     /// Process a decrypted sealed-envelope payload.
     ///
     /// Returns Err ONLY for TRANSIENT failures (DB errors, failed sync
@@ -2422,7 +2448,6 @@ impl IrohNetwork {
     async fn handle_content_payload(
         &self,
         sender_public_key: String,
-        envelope_timestamp: i64,
         payload: super::crypto::ContentPayload,
     ) -> Result<(), String> {
         match payload {
@@ -2431,7 +2456,7 @@ impl IrohNetwork {
                 content,
                 node_id,
                 blob_refs,
-                sent_at,
+                authorship,
                 is_backfill,
             } => {
                 // AUTHORIZATION: a decryptable envelope is not consent - only
@@ -2443,13 +2468,16 @@ impl IrohNetwork {
                 {
                     return Ok(());
                 }
-                // Precise time is inside the ciphertext; envelope
-                // timestamp (hour-coarse) is the legacy fallback
-                let timestamp = if sent_at > 0 {
-                    sent_at
-                } else {
-                    envelope_timestamp
-                };
+                if !self.accepts_authored(
+                    &sender_public_key,
+                    &authorship,
+                    &super::crypto::Authored::Post {
+                        post_id: &post_id,
+                        content: &content,
+                    },
+                ) {
+                    return Ok(());
+                }
                 // Get sender's user_id from their public key
                 let sender_user_id = super::types::SqliteUuid::from_public_key(&sender_public_key);
 
@@ -2476,11 +2504,15 @@ impl IrohNetwork {
                 #[derive(serde::Serialize, Clone)]
                 struct DecryptedPostEvent {
                     post_id: String,
+                    /// The AUTHOR (not necessarily the sender: during a
+                    /// restore a friend hands back our own posts)
                     user_id: super::types::SqliteUuid,
                     public_key: String,
                     node_id: String,
                     content: String,
-                    timestamp: i64,
+                    /// Verified; passed back unchanged to create_post_with_id,
+                    /// which checks it again against the key we hold
+                    authorship: super::crypto::Authorship,
                     blob_refs: Vec<super::types::BlobReference>,
                     is_backfill: bool,
                 }
@@ -2489,11 +2521,13 @@ impl IrohNetwork {
                     "sealed-post-received",
                     DecryptedPostEvent {
                         post_id,
-                        user_id: sender_user_id,
-                        public_key: sender_public_key.clone(),
+                        user_id: super::types::SqliteUuid::from_public_key(
+                            &authorship.author_public_key,
+                        ),
+                        public_key: authorship.author_public_key.clone(),
                         node_id,
                         content,
-                        timestamp,
+                        authorship,
                         blob_refs,
                         is_backfill,
                     },
@@ -2507,7 +2541,9 @@ impl IrohNetwork {
                 message_id,
                 content,
                 thread_id,
-                sent_at,
+                recipient_public_key,
+                authorship,
+                content_sealed_to_recipient,
             } => {
                 // AUTHORIZATION: only accepted, non-blocked friends may drop a
                 // DM into our conversation list
@@ -2517,12 +2553,73 @@ impl IrohNetwork {
                 {
                     return Ok(());
                 }
-                let timestamp = if sent_at > 0 {
-                    sent_at
+                // A friend handing back (during our restore) a message they
+                // wrote to us sends the ciphertext they hold, encrypted to our
+                // key. Decrypt it first; the author signature covers the
+                // plaintext and is checked below like any other DM.
+                let content = if content_sealed_to_recipient {
+                    if recipient_public_key != self.public_key {
+                        println!(
+                            "[IROH] Dropping DM {}: sealed content not addressed to us",
+                            message_id
+                        );
+                        return Ok(());
+                    }
+                    let plaintext = self
+                        .db
+                        .get_user_encryption_private_key(self.user_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|key| Database::decrypt_message(&content, "", &key).ok());
+                    match plaintext {
+                        Some(p) => p,
+                        None => {
+                            println!(
+                                "[IROH] Dropping DM {}: cannot decrypt handed-back content",
+                                message_id
+                            );
+                            return Ok(());
+                        }
+                    }
                 } else {
-                    envelope_timestamp
+                    content
+                };
+                if !self.accepts_authored(
+                    &sender_public_key,
+                    &authorship,
+                    &super::crypto::Authored::DirectMessage {
+                        message_id: &message_id,
+                        recipient_public_key: &recipient_public_key,
+                        content: &content,
+                    },
+                ) {
+                    return Ok(());
+                }
+                // A DM is between its author and its recipient, and one of
+                // them is the sender while the other is us: their message to
+                // us, or (restore) our message to them handed back.
+                let author_is_sender = authorship.author_public_key == sender_public_key;
+                let expected_recipient = if author_is_sender {
+                    self.public_key.as_str()
+                } else {
+                    sender_public_key.as_str()
+                };
+                if recipient_public_key != expected_recipient {
+                    println!(
+                        "[IROH] Dropping DM {}: not between us and the sender",
+                        message_id
+                    );
+                    return Ok(());
+                }
+                let Ok(db_message_id) = super::types::SqliteUuid::parse_str(&message_id) else {
+                    println!("[IROH] Dropping DM with bad id {}", message_id);
+                    return Ok(());
                 };
                 let sender_user_id = super::types::SqliteUuid::from_public_key(&sender_public_key);
+                let author_user_id =
+                    super::types::SqliteUuid::from_public_key(&authorship.author_public_key);
+                let recipient_user_id =
+                    super::types::SqliteUuid::from_public_key(&recipient_public_key);
                 println!(
                     "[IROH] Received encrypted DM from {}: {} chars",
                     sender_public_key,
@@ -2550,21 +2647,14 @@ impl IrohNetwork {
 
                 // PERSIST the message BEFORE emitting: the event only
                 // refreshes the UI - the DB row is what the conversation
-                // view actually renders. The old handler only emitted the
-                // event, so the message was lost the moment it fired.
-                // Dedup by message id (gossip can redeliver).
-                let db_message_id = super::types::SqliteUuid::parse_str(&message_id)
-                    .unwrap_or_else(|_| super::types::SqliteUuid::new());
-                let created_at = chrono::DateTime::from_timestamp(timestamp, 0)
-                    .unwrap_or_else(chrono::Utc::now)
-                    .to_rfc3339();
+                // view actually renders. Dedup by message id (gossip can
+                // redeliver).
                 match self.db.store_received_message(
                     db_message_id,
-                    sender_user_id,
-                    self.user_id,
                     &content,
                     thread_id,
-                    &created_at,
+                    &recipient_public_key,
+                    &authorship,
                 ) {
                     Ok(true) => {
                         println!("[IROH] [OK] Stored incoming DM {}", db_message_id)
@@ -2577,6 +2667,10 @@ impl IrohNetwork {
                         );
                         return Ok(());
                     }
+                    Err(e) if super::database::is_authorship_rejection(&e) => {
+                        println!("[IROH] Dropping DM {}: {}", db_message_id, e);
+                        return Ok(());
+                    }
                     Err(e) => {
                         println!("[IROH] Failed to store incoming DM: {}", e);
                         // Transient (DB) failure: propagate so the envelope
@@ -2585,19 +2679,19 @@ impl IrohNetwork {
                     }
                 }
 
-                // Same event shape the frontend has always
-                // consumed for incoming DMs
+                // Same event shape the frontend has always consumed for
+                // incoming DMs; the time is the author's signed posted_at
                 let _ = self.app_handle.emit(
                     "p2p-message-received",
                     serde_json::json!({
                         "message": {
                             "DirectMessage": {
                                 "message_id": message_id,
-                                "from_user_id": sender_user_id,
-                                "from_public_key": sender_public_key,
-                                "to_user_id": self.user_id,
+                                "from_user_id": author_user_id,
+                                "from_public_key": authorship.author_public_key,
+                                "to_user_id": recipient_user_id,
                                 "encrypted_content": content,
-                                "timestamp": timestamp,
+                                "posted_at": authorship.posted_at,
                                 "device_id": null,
                             }
                         }
@@ -2607,17 +2701,27 @@ impl IrohNetwork {
             super::crypto::ContentPayload::CommunityPost {
                 community_id,
                 community_name,
+                post_id,
                 content,
                 attachments,
                 node_id,
                 blob_refs,
                 show_in_main_feed,
-                sent_at,
+                authorship,
             } => {
-                let timestamp = if sent_at > 0 {
-                    sent_at
-                } else {
-                    envelope_timestamp
+                // A community post is a post: its author must be the
+                // authenticated sender, and the signature is checked against
+                // the key we hold when it is stored below.
+                if authorship.author_public_key != sender_public_key {
+                    println!("[IROH] Dropping community post: author is not the sender");
+                    return Ok(());
+                }
+                let post_uuid = match super::types::SqliteUuid::parse_str(&post_id) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        println!("[IROH] Dropping community post with bad id: {}", e);
+                        return Ok(());
+                    }
                 };
                 let sender_user_id = super::types::SqliteUuid::from_public_key(&sender_public_key);
                 println!(
@@ -2662,8 +2766,11 @@ impl IrohNetwork {
                     }
                 }
 
-                // Create the post in database
-                match self.db.create_post(sender_user_id, &content, false) {
+                // Store the post (verified against the author's key)
+                match self
+                    .db
+                    .create_post_with_id(post_uuid, &content, false, &authorship)
+                {
                     Ok(post) => {
                         // Link it to the community
                         if let Err(e) = self.db.create_community_post(
@@ -2730,7 +2837,7 @@ impl IrohNetwork {
                             public_key: String,
                             content: String,
                             show_in_main_feed: bool,
-                            timestamp: i64,
+                            posted_at: i64,
                             attachments: Option<Vec<super::types::MediaAttachmentWithData>>,
                         }
 
@@ -2744,11 +2851,14 @@ impl IrohNetwork {
                                 public_key: sender_public_key.clone(),
                                 content,
                                 show_in_main_feed,
-                                timestamp,
+                                posted_at: authorship.posted_at,
                                 attachments,
                             },
                         );
                         println!("[IROH] [OK] Stored and emitted community post");
+                    }
+                    Err(e) if super::database::is_authorship_rejection(&e) => {
+                        println!("[IROH] Dropping community post {}: {}", post_id, e);
                     }
                     Err(e) => {
                         println!("[IROH] Failed to create community post: {}", e);
@@ -2843,7 +2953,7 @@ impl IrohNetwork {
                 post_id,
                 content,
                 parent_comment_id,
-                sent_at,
+                authorship,
             } => {
                 // AUTHORIZATION: comments are friend-scoped content
                 if !self
@@ -2852,75 +2962,64 @@ impl IrohNetwork {
                 {
                     return Ok(());
                 }
-                let timestamp = if sent_at > 0 {
-                    sent_at
-                } else {
-                    envelope_timestamp
-                };
-                let sender_user_id = super::types::SqliteUuid::from_public_key(&sender_public_key);
+                if !self.accepts_authored(
+                    &sender_public_key,
+                    &authorship,
+                    &super::crypto::Authored::Comment {
+                        comment_id: &comment_id,
+                        post_id: &post_id,
+                        parent_comment_id: parent_comment_id.as_deref(),
+                        content: &content,
+                    },
+                ) {
+                    return Ok(());
+                }
                 println!(
                     "[IROH] Received post comment from {} on post {}",
                     sender_public_key, post_id
                 );
 
                 // Parse IDs
-                let comment_uuid = match super::types::SqliteUuid::parse_str(&comment_id) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        println!("[IROH] Failed to parse comment_id: {}", e);
+                let (Ok(comment_uuid), Ok(post_uuid)) = (
+                    super::types::SqliteUuid::parse_str(&comment_id),
+                    super::types::SqliteUuid::parse_str(&post_id),
+                ) else {
+                    println!("[IROH] Dropping comment with bad ids");
+                    return Ok(());
+                };
+                let parent_uuid = match parent_comment_id.as_deref() {
+                    None => None,
+                    Some(id) => match super::types::SqliteUuid::parse_str(id) {
+                        Ok(id) => Some(id),
+                        Err(_) => {
+                            println!("[IROH] Dropping comment with bad parent id");
+                            return Ok(());
+                        }
+                    },
+                };
+
+                // Store it: verified against the key we hold for the author
+                match self.db.store_authored_comment(
+                    comment_uuid,
+                    post_uuid,
+                    &content,
+                    parent_uuid,
+                    &authorship,
+                ) {
+                    Ok(true) => println!("[IROH] ✓ Saved comment to database"),
+                    Ok(false) => {
+                        println!("[IROH] Comment {} already stored", comment_id);
                         return Ok(());
                     }
-                };
-                let post_uuid = match super::types::SqliteUuid::parse_str(&post_id) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        println!("[IROH] Failed to parse post_id: {}", e);
+                    Err(e) if super::database::is_authorship_rejection(&e) => {
+                        println!("[IROH] Dropping comment {}: {}", comment_id, e);
                         return Ok(());
                     }
-                };
-                let parent_uuid = parent_comment_id
-                    .as_ref()
-                    .and_then(|id| super::types::SqliteUuid::parse_str(id).ok());
-
-                // Ensure sender exists and save comment
-                // NOTE: Using lock() instead of try_lock() - CRITICAL for comment persistence
-                {
-                    let conn = self.db.conn.lock().unwrap();
-                    let now = chrono::Utc::now().to_rfc3339();
-
-                    // Ensure sender exists
-                    let _ = conn.execute(
-                        "INSERT OR IGNORE INTO users (id, display_name, public_key, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        rusqlite::params![
-                            sender_user_id,
-                            format!("User_{}", &sender_public_key[..8.min(sender_public_key.len())]),
-                            &sender_public_key,
-                            &now,
-                            &now
-                        ],
-                    );
-
-                    // Save comment (OR IGNORE for duplicates)
-                    if let Err(e) = conn.execute(
-                        "INSERT OR IGNORE INTO post_comments (id, post_id, user_id, content, parent_comment_id, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        rusqlite::params![
-                            comment_uuid,
-                            post_uuid,
-                            sender_user_id,
-                            &content,
-                            parent_uuid,
-                            &now,
-                            &now
-                        ],
-                    ) {
+                    Err(e) => {
                         println!("[IROH] Warning: Failed to save comment: {}", e);
                         // Transient DB failure: leave the envelope unmarked so
                         // a redelivery retries the save
                         return Err(format!("failed to save comment: {}", e));
-                    } else {
-                        println!("[IROH] ✓ Saved comment to database");
                     }
                 }
 
@@ -2930,11 +3029,11 @@ impl IrohNetwork {
                     serde_json::json!({
                         "commentId": comment_id,
                         "postId": post_id,
-                        "userId": sender_user_id.to_string(),
-                        "publicKey": sender_public_key,
+                        "userId": super::types::SqliteUuid::from_public_key(&authorship.author_public_key).to_string(),
+                        "publicKey": authorship.author_public_key,
                         "content": content,
                         "parentCommentId": parent_comment_id,
-                        "timestamp": timestamp
+                        "postedAt": authorship.posted_at
                     }),
                 );
                 println!("[IROH] ✓ Emitted p2p-post-comment event");
@@ -2943,7 +3042,7 @@ impl IrohNetwork {
                 post_id,
                 emoji,
                 action,
-                sent_at,
+                authorship,
             } => {
                 // AUTHORIZATION: reactions are friend-scoped content
                 if !self
@@ -2970,75 +3069,69 @@ impl IrohNetwork {
                     );
                     return Ok(());
                 }
-                let timestamp = if sent_at > 0 {
-                    sent_at
-                } else {
-                    envelope_timestamp
-                };
-                let sender_user_id = super::types::SqliteUuid::from_public_key(&sender_public_key);
+                if !self.accepts_authored(
+                    &sender_public_key,
+                    &authorship,
+                    &super::crypto::Authored::Reaction {
+                        post_id: &post_id,
+                        emoji: &emoji,
+                        action: &action,
+                    },
+                ) {
+                    return Ok(());
+                }
                 println!(
                     "[IROH] Received post reaction from {}: {} {} on post {}",
                     sender_public_key, action, emoji, post_id
                 );
 
-                // Parse post ID
-                let post_uuid = match super::types::SqliteUuid::parse_str(&post_id) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        println!("[IROH] Failed to parse post_id: {}", e);
-                        return Ok(());
-                    }
+                let Ok(post_uuid) = super::types::SqliteUuid::parse_str(&post_id) else {
+                    println!("[IROH] Dropping reaction with bad post id");
+                    return Ok(());
                 };
 
-                // Save or remove reaction
-                // NOTE: Using lock() instead of try_lock() - CRITICAL for reaction persistence
+                // Add or retract it: verified against the key we hold for the
+                // author, so nobody can retract someone else's reaction
+                match self
+                    .db
+                    .apply_authored_reaction(post_uuid, &emoji, &action, &authorship)
                 {
-                    let conn = self.db.conn.lock().unwrap();
-                    let now = chrono::Utc::now().to_rfc3339();
-
-                    // Ensure sender exists
-                    let _ = conn.execute(
-                        "INSERT OR IGNORE INTO users (id, display_name, public_key, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        rusqlite::params![
-                            sender_user_id,
-                            format!("User_{}", &sender_public_key[..8.min(sender_public_key.len())]),
-                            &sender_public_key,
-                            &now,
-                            &now
-                        ],
-                    );
-
-                    if action == "add" {
-                        // Use REPLACE to handle existing reactions
-                        if let Err(e) = conn.execute(
-                            "INSERT OR REPLACE INTO post_reactions (id, post_id, user_id, emoji, created_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                            rusqlite::params![
-                                super::types::SqliteUuid::new(),
+                    Ok(newly_added) => {
+                        println!("[IROH] ✓ Applied reaction ({})", action);
+                        // A friend's NEW reaction on one of our posts: alert.
+                        // Only recent ones - a restore or long-offline
+                        // catch-up must not flood us with old reactions.
+                        const ALERT_WINDOW_MS: i64 = 2 * 24 * 3600 * 1000;
+                        let recent =
+                            super::crypto::now_millis() - authorship.posted_at < ALERT_WINDOW_MS;
+                        if newly_added && recent {
+                            let reactor = super::types::SqliteUuid::from_public_key(
+                                &authorship.author_public_key,
+                            );
+                            match self.db.notify_reaction_on_own_post(
+                                self.user_id,
                                 post_uuid,
-                                sender_user_id,
+                                reactor,
                                 &emoji,
-                                &now
-                            ],
-                        ) {
-                            println!("[IROH] Warning: Failed to save reaction: {}", e);
-                            // Transient DB failure: leave the envelope unmarked
-                            // so a redelivery retries the save
-                            return Err(format!("failed to save reaction: {}", e));
-                        } else {
-                            println!("[IROH] ✓ Saved reaction to database");
+                            ) {
+                                Ok(Some(notification)) => {
+                                    let _ =
+                                        self.app_handle.emit("notification-created", &notification);
+                                }
+                                Ok(None) => {}
+                                Err(e) => println!("[IROH] Failed to create reaction alert: {}", e),
+                            }
                         }
-                    } else if action == "remove" {
-                        if let Err(e) = conn.execute(
-                            "DELETE FROM post_reactions WHERE post_id = ?1 AND user_id = ?2",
-                            rusqlite::params![post_uuid, sender_user_id],
-                        ) {
-                            println!("[IROH] Warning: Failed to remove reaction: {}", e);
-                            return Err(format!("failed to remove reaction: {}", e));
-                        } else {
-                            println!("[IROH] ✓ Removed reaction from database");
-                        }
+                    }
+                    Err(e) if super::database::is_authorship_rejection(&e) => {
+                        println!("[IROH] Dropping reaction: {}", e);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        println!("[IROH] Warning: Failed to apply reaction: {}", e);
+                        // Transient DB failure: leave the envelope unmarked
+                        // so a redelivery retries the save
+                        return Err(format!("failed to apply reaction: {}", e));
                     }
                 }
 
@@ -3047,11 +3140,11 @@ impl IrohNetwork {
                     "p2p-post-reaction",
                     serde_json::json!({
                         "postId": post_id,
-                        "userId": sender_user_id.to_string(),
-                        "publicKey": sender_public_key,
+                        "userId": super::types::SqliteUuid::from_public_key(&authorship.author_public_key).to_string(),
+                        "publicKey": authorship.author_public_key,
                         "emoji": emoji,
                         "action": action,
-                        "timestamp": timestamp
+                        "postedAt": authorship.posted_at
                     }),
                 );
                 println!("[IROH] ✓ Emitted p2p-post-reaction event");
@@ -3210,12 +3303,15 @@ impl IrohNetwork {
                     prekey_created_at,
                 );
             }
-            super::crypto::ContentPayload::FriendSyncRequest { since, .. } => {
+            super::crypto::ContentPayload::FriendSyncRequest {
+                since, mine_since, ..
+            } => {
                 // A friend came back online and wants the posts
                 // they missed. sender_public_key is authenticated;
                 // resend_posts_to_friend re-checks the friendship
                 // is accepted before sending anything.
-                self.resend_posts_to_friend(&sender_public_key, since).await;
+                self.resend_posts_to_friend(&sender_public_key, since, mine_since)
+                    .await;
             }
         }
         Ok(())
@@ -4108,147 +4204,50 @@ impl IrohNetwork {
             friend_user_id
         );
 
-        // 1. Ensure the friend user exists in database with their actual display name and encryption key
-        // Use ON CONFLICT(public_key) since that's the reliable unique identifier
-        // CRITICAL: Store encryption_public_key so we can encrypt comments/reactions to them
-        // NOTE: Using lock() instead of try_lock() because this MUST succeed - data loss is unacceptable
-        {
-            let conn = self.db.conn.lock().unwrap();
-            // Use empty string check since encryption_public_key might be "" for old clients
-            let enc_key = if from_encryption_public_key.is_empty() {
-                None
-            } else {
-                Some(&from_encryption_public_key)
-            };
-            if let Err(e) = conn.execute(
-                        "INSERT INTO users (id, display_name, public_key, encryption_public_key, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT(public_key) DO UPDATE SET
-                            display_name = excluded.display_name,
-                            encryption_public_key = COALESCE(excluded.encryption_public_key, encryption_public_key),
-                            updated_at = excluded.updated_at",
-                        rusqlite::params![
-                            friend_user_id,  // Use computed ID, not from message
-                            &from_display_name,
-                            &from_public_key,
-                            enc_key,
-                            chrono::Utc::now().to_rfc3339(),
-                            chrono::Utc::now().to_rfc3339()
-                        ],
-                    ) {
-                        println!("[IROH] Warning: Failed to create/update friend user: {}", e);
-                    } else {
-                        println!("[IROH] [OK] Created/updated friend user {} with display name: {} (enc_key: {})",
-                            friend_user_id, from_display_name, if enc_key.is_some() { "yes" } else { "no" });
-                    }
-        }
+        // Record the request. Only a real change reaches the UI: a pending
+        // FriendRequest is re-sent on every presence announcement, and
+        // treating each re-send as new showed "New friend request received"
+        // over and over.
+        let peer_encryption_key = from_encryption_public_key.clone();
+        let peer = super::database::FriendHandshakePeer {
+            public_key: from_public_key.clone(),
+            encryption_public_key: from_encryption_public_key,
+            display_name: from_display_name,
+            node_id: from_node_id.clone(),
+            relay_url: from_relay_url.clone(),
+        };
+        let outcome = match self.db.apply_incoming_friend_request(self.user_id, &peer) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                println!(
+                    "[IROH] Warning: Failed to record FriendRequest from {}: {}",
+                    from_public_key, e
+                );
+                super::database::FriendHandshakeOutcome::Unchanged
+            }
+        };
+        println!(
+            "[IROH] FriendRequest from {} -> {:?}",
+            from_public_key, outcome
+        );
+        self.emit_friend_handshake_event(outcome, friend_user_id, &from_public_key, &from_node_id);
 
-        // 2. Create incoming friend request in database (status = 'pending')
-        // User must accept this request before friendship is established
-        // Convention: user_id = sender (initiator), friend_user_id = receiver
-        // IMPORTANT: Check both directions to avoid duplicate rows when both users send requests
-        // NOTE: Using lock() instead of try_lock() because this MUST succeed - data loss is unacceptable
-        let mut auto_accepted = false;
-        {
-            let conn = self.db.conn.lock().unwrap();
-            let now = chrono::Utc::now().to_rfc3339();
-
-            // Check if any connection exists in either direction
-            let existing: Option<(String, super::types::SqliteUuid)> = conn.query_row(
-                        "SELECT status, initiated_by FROM p2p_connections
-                         WHERE (user_id = ?1 AND friend_user_id = ?2) OR (user_id = ?2 AND friend_user_id = ?1)",
-                        rusqlite::params![self.user_id, friend_user_id],
-                        |row| Ok((row.get(0)?, row.get(1)?))
-                    ).ok();
-
-            match existing {
-                Some((status, _)) if status == "accepted" => {
-                    // Already friends - just update their node info
-                    println!(
-                        "[IROH] Already friends with {}, updating node info",
-                        from_public_key
-                    );
-                    let _ = conn.execute(
-                                "UPDATE p2p_connections SET iroh_node_id = ?1, friend_relay_url = ?2, updated_at = ?3
-                                 WHERE (user_id = ?4 AND friend_user_id = ?5) OR (user_id = ?5 AND friend_user_id = ?4)",
-                                rusqlite::params![&from_node_id, &from_relay_url, &now, self.user_id, friend_user_id],
-                            );
-                }
-                Some((status, initiated_by))
-                    if status == "pending" && initiated_by == self.user_id =>
-                {
-                    // We already sent THEM a request and they're sending us one - auto-accept!
-                    println!(
-                        "[IROH] Mutual friend request detected! Auto-accepting with {}",
-                        from_public_key
-                    );
-                    let _ = conn.execute(
-                                "UPDATE p2p_connections SET status = 'accepted', iroh_node_id = ?1, friend_relay_url = ?2, updated_at = ?3
-                                 WHERE (user_id = ?4 AND friend_user_id = ?5) OR (user_id = ?5 AND friend_user_id = ?4)",
-                                rusqlite::params![&from_node_id, &from_relay_url, &now, self.user_id, friend_user_id],
-                            );
-                    auto_accepted = true;
-                }
-                Some((status, _)) if status == "pending" => {
-                    // They already sent us a request (we haven't accepted) - update their node info
-                    println!(
-                        "[IROH] Already have pending request from {}, updating node info",
-                        from_public_key
-                    );
-                    let _ = conn.execute(
-                                "UPDATE p2p_connections SET iroh_node_id = ?1, friend_relay_url = ?2, updated_at = ?3
-                                 WHERE (user_id = ?4 AND friend_user_id = ?5) OR (user_id = ?5 AND friend_user_id = ?4)",
-                                rusqlite::params![&from_node_id, &from_relay_url, &now, self.user_id, friend_user_id],
-                            );
-                }
-                _ => {
-                    // No existing connection - create new incoming request
-                    // CRITICAL: user_id must ALWAYS be the local user (self) for queries to work
-                    // friend_user_id is the friend we're connecting to (computed from public key)
-                    // initiated_by tracks who sent the original request
-                    if let Err(e) = conn.execute(
-                                "INSERT INTO p2p_connections (id, user_id, friend_user_id, status, initiated_by, created_at, updated_at, iroh_node_id, friend_relay_url)
-                                 VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8)",
-                                rusqlite::params![
-                                    super::types::SqliteUuid::new(),
-                                    self.user_id,     // user_id = ALWAYS the local user (us)
-                                    friend_user_id,   // friend_user_id = computed from sender's public key
-                                    friend_user_id,   // initiated_by = sender (they sent the request)
-                                    &now,
-                                    &now,
-                                    &from_node_id,
-                                    &from_relay_url,
-                                ],
-                            ) {
-                                println!("[IROH] Warning: Failed to create friend request: {}", e);
-                            } else {
-                                println!("[IROH] [OK] Incoming friend request created from {} (our user_id={}, friend_user_id={})",
-                                    from_public_key, self.user_id, friend_user_id);
-                            }
-                }
+        // An existing friend asking again has lost the friendship on their
+        // side (restore / reinstall). We already agreed to it: confirm, sealed
+        // to the identity key their request carries, so their pending request
+        // is promoted and they can ask for their content back.
+        if outcome == super::database::FriendHandshakeOutcome::AlreadyFriends {
+            match self.send_friend_accepted_sealed(&peer_encryption_key).await {
+                Ok(()) => println!(
+                    "[IROH] Re-confirmed friendship with {} (they lost their copy)",
+                    from_public_key
+                ),
+                Err(e) => println!(
+                    "[IROH] Failed to re-confirm friendship with {}: {}",
+                    from_public_key, e
+                ),
             }
         }
-
-        // Emit acceptance event AFTER releasing the database lock
-        if auto_accepted {
-            let _ = self.app_handle.emit(
-                "friend-request-accepted",
-                serde_json::json!({
-                    "friend_user_id": friend_user_id.to_string(),
-                    "friend_public_key": from_public_key,
-                }),
-            );
-        }
-
-        // Emit event to UI so it can show the pending request
-        let _ = self.app_handle.emit(
-            "friend-request-received",
-            serde_json::json!({
-                "from_user_id": friend_user_id.to_string(),
-                "from_public_key": from_public_key,
-                "from_node_id": from_node_id,
-            }),
-        );
 
         // 3. Add friend's node address to the address book for direct connection
         if let Ok(peer_node_id) = from_node_id.parse::<iroh::EndpointId>() {
@@ -4266,8 +4265,6 @@ impl IrohNetwork {
                 println!("[IROH] Gossip mesh already functional (received message), skipping resubscription");
             }
         }
-
-        println!("[IROH] [OK] Friend request received, waiting for user to accept");
     }
 
     /// Process an authenticated friend acceptance (sealed + signed, like
@@ -4299,209 +4296,32 @@ impl IrohNetwork {
             friend_user_id
         );
 
-        // Ensure the friend user exists with their proper display name and encryption key
-        // CRITICAL: Store encryption_public_key so we can encrypt comments/reactions to them
-        // Use INSERT ON CONFLICT to handle both new users and stub-named users
-        // NOTE: Using lock() instead of try_lock() because this MUST succeed - data loss is unacceptable
-        {
-            let conn = self.db.conn.lock().unwrap();
-            // Use empty string check since encryption_public_key might be "" for old clients
-            let enc_key = if from_encryption_public_key.is_empty() {
-                None
-            } else {
-                Some(&from_encryption_public_key)
-            };
-            if let Err(e) = conn.execute(
-                        "INSERT INTO users (id, display_name, public_key, encryption_public_key, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT(public_key) DO UPDATE SET
-                            display_name = excluded.display_name,
-                            encryption_public_key = COALESCE(excluded.encryption_public_key, encryption_public_key),
-                            updated_at = excluded.updated_at",
-                        rusqlite::params![
-                            friend_user_id,
-                            &from_display_name,
-                            &from_public_key,
-                            enc_key,
-                            chrono::Utc::now().to_rfc3339(),
-                            chrono::Utc::now().to_rfc3339()
-                        ],
-                    ) {
-                        println!("[IROH] Warning: Failed to create/update friend user: {}", e);
-                    } else {
-                        println!("[IROH] [OK] Created/updated friend user with display name: {} (enc_key: {})",
-                            from_display_name, if enc_key.is_some() { "yes" } else { "no" });
-                    }
-        }
-
-        // AUTHORIZATION: a FriendAccepted is only meaningful as the second half
-        // of a handshake WE started. Our X25519 key is published in every invite
-        // QR, so anyone who has seen an invite can seal us a well-formed
-        // FriendAccepted; promoting on that alone handed them friend-level
-        // access. We therefore only flip to 'accepted' when a pending row
-        // exists that WE initiated.
-        let we_initiated_pending = match self
-            .db
-            .has_locally_initiated_pending_request(self.user_id, friend_user_id)
-        {
-            Ok(v) => v,
+        // Record the acceptance. Only a real change reaches the UI: the
+        // accepting side re-sends FriendAccepted on every presence cycle, and
+        // treating each re-send as new showed "Friend request accepted" again
+        // and again on the requester's phone.
+        let peer = super::database::FriendHandshakePeer {
+            public_key: from_public_key.clone(),
+            encryption_public_key: from_encryption_public_key,
+            display_name: from_display_name,
+            node_id: from_node_id.clone(),
+            relay_url: from_relay_url.clone(),
+        };
+        let outcome = match self.db.apply_friend_accepted(self.user_id, &peer) {
+            Ok(outcome) => outcome,
             Err(e) => {
                 println!(
-                    "[IROH] Warning: could not check pending friend request ({}) - treating as unsolicited",
-                    e
+                    "[IROH] Warning: Failed to record FriendAccepted from {}: {}",
+                    from_public_key, e
                 );
-                false
+                super::database::FriendHandshakeOutcome::Unchanged
             }
         };
-
-        // Did we end up with an accepted friendship? Drives which UI event fires.
-        let mut now_accepted = false;
-
-        {
-            let conn = self.lock_db_conn_blocking();
-            let now = chrono::Utc::now().to_rfc3339();
-            println!(
-                "[IROH] Updating p2p_connections: user_id={}, friend_user_id={} (we_initiated_pending={})",
-                self.user_id, friend_user_id, we_initiated_pending
-            );
-
-            // Promote the pending request we sent - and ONLY that one. The
-            // initiated_by clause keeps an INCOMING pending request (one they
-            // sent us, awaiting the local user's approval) from being
-            // self-accepted by the sender.
-            let rows_affected = if we_initiated_pending {
-                match conn.execute(
-                        "UPDATE p2p_connections SET status = 'accepted', updated_at = ?1, iroh_node_id = ?4, friend_relay_url = ?5
-                         WHERE ((user_id = ?2 AND friend_user_id = ?3) OR (user_id = ?3 AND friend_user_id = ?2))
-                           AND status = 'pending' AND initiated_by = ?2",
-                        rusqlite::params![
-                            &now,
-                            self.user_id,
-                            friend_user_id,
-                            &from_node_id,
-                            &from_relay_url,
-                        ],
-                    ) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            println!("[IROH] Warning: Failed to update friend request to accepted: {}", e);
-                            0
-                        }
-                    }
-            } else {
-                0
-            };
-
-            if rows_affected > 0 {
-                now_accepted = true;
-                println!(
-                    "[IROH] [OK] Friend request accepted by {}, {} row(s) updated",
-                    from_public_key, rows_affected
-                );
-            } else {
-                // No request of ours to promote - check what we already have
-                // Check both directions since connection could be stored either way
-                let existing_status: Option<String> = conn.query_row(
-                            "SELECT status FROM p2p_connections
-                             WHERE (user_id = ?1 AND friend_user_id = ?2) OR (user_id = ?2 AND friend_user_id = ?1)",
-                            rusqlite::params![self.user_id, friend_user_id],
-                            |row| row.get(0)
-                        ).ok();
-
-                match existing_status.as_deref() {
-                    Some("accepted") => {
-                        now_accepted = true;
-                        println!("[IROH] Friendship already accepted, updating node info");
-                        // Update node info even if already accepted
-                        let _ = conn.execute(
-                                    "UPDATE p2p_connections SET iroh_node_id = ?1, friend_relay_url = ?2, updated_at = ?3
-                                     WHERE (user_id = ?4 AND friend_user_id = ?5) OR (user_id = ?5 AND friend_user_id = ?4)",
-                                    rusqlite::params![&from_node_id, &from_relay_url, &now, self.user_id, friend_user_id],
-                                );
-                    }
-                    Some(status) => {
-                        // e.g. an incoming 'pending' request, or a rejected /
-                        // blocked row. NEVER force these to accepted - only the
-                        // local user may do that. Record the reachability info
-                        // so the address survives, and leave status alone.
-                        println!(
-                            "[IROH] FriendAccepted from {} but connection status is '{}' - refusing to promote; updating node info only",
-                            from_public_key, status
-                        );
-                        let _ = conn.execute(
-                                    "UPDATE p2p_connections SET iroh_node_id = ?1, friend_relay_url = ?2, updated_at = ?3
-                                     WHERE (user_id = ?4 AND friend_user_id = ?5) OR (user_id = ?5 AND friend_user_id = ?4)",
-                                    rusqlite::params![&from_node_id, &from_relay_url, &now, self.user_id, friend_user_id],
-                                );
-                    }
-                    None => {
-                        // Unsolicited FriendAccepted with no connection at all
-                        // (their acceptance arrived after our data was wiped, or
-                        // it is simply a stranger). Record it as an INCOMING
-                        // PENDING request so the local user can approve it -
-                        // never as an accepted friendship.
-                        println!("[IROH] Unsolicited FriendAccepted from {} with no existing connection - recording as a pending incoming request", from_public_key);
-
-                        // First ensure the user record exists
-                        if let Err(e) = conn.execute(
-                                    "INSERT OR IGNORE INTO users (id, display_name, public_key, created_at, updated_at)
-                                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                                    rusqlite::params![
-                                        friend_user_id,
-                                        &from_display_name,
-                                        &from_public_key,
-                                        &now,
-                                        &now,
-                                    ],
-                                ) {
-                                    println!("[IROH] Warning: Failed to create user record: {}", e);
-                                }
-
-                        // initiated_by = them: this is an incoming request
-                        // awaiting the local user's approval
-                        if let Err(e) = conn.execute(
-                                    "INSERT INTO p2p_connections (id, user_id, friend_user_id, status, initiated_by, iroh_node_id, friend_relay_url, created_at, updated_at)
-                                     VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8)",
-                                    rusqlite::params![
-                                        super::types::SqliteUuid::new(),
-                                        self.user_id,
-                                        friend_user_id,
-                                        friend_user_id, // They initiated
-                                        &from_node_id,
-                                        &from_relay_url,
-                                        &now,
-                                        &now,
-                                    ],
-                                ) {
-                                    println!("[IROH] Warning: Failed to create pending friendship: {}", e);
-                                } else {
-                                    println!("[IROH] [OK] Recorded pending incoming request from unsolicited FriendAccepted");
-                                }
-                    }
-                }
-            }
-        }
-
-        // Emit event to UI so it can refresh the friends list. An unsolicited
-        // acceptance is surfaced as a REQUEST to approve, not as a new friend.
-        if now_accepted {
-            let _ = self.app_handle.emit(
-                "friend-accepted",
-                serde_json::json!({
-                    "from_user_id": friend_user_id.to_string(),
-                    "from_public_key": from_public_key,
-                }),
-            );
-        } else {
-            let _ = self.app_handle.emit(
-                "friend-request-received",
-                serde_json::json!({
-                    "from_user_id": friend_user_id.to_string(),
-                    "from_public_key": from_public_key,
-                    "from_node_id": from_node_id,
-                }),
-            );
-        }
+        println!(
+            "[IROH] FriendAccepted from {} -> {:?}",
+            from_public_key, outcome
+        );
+        self.emit_friend_handshake_event(outcome, friend_user_id, &from_public_key, &from_node_id);
 
         // Add their node address to the address book for direct connection
         if let Ok(peer_node_id) = from_node_id.parse::<iroh::EndpointId>() {
@@ -4522,17 +4342,40 @@ impl IrohNetwork {
                 self.add_connected_peer(peer_node_id).await;
             }
         }
+    }
 
-        if now_accepted {
-            println!(
-                "[IROH] [OK] Friendship fully established with {}!",
-                from_public_key
-            );
-        } else {
-            println!(
-                "[IROH] FriendAccepted from {} processed without granting friendship (awaiting local approval)",
-                from_public_key
-            );
+    /// Tell the UI about a friend handshake, but only when it changed
+    /// something. Re-sent FriendRequest / FriendAccepted messages come back as
+    /// `Unchanged` and stay silent, so their toasts appear once.
+    fn emit_friend_handshake_event(
+        &self,
+        outcome: super::database::FriendHandshakeOutcome,
+        friend_user_id: super::types::SqliteUuid,
+        from_public_key: &str,
+        from_node_id: &str,
+    ) {
+        use super::database::FriendHandshakeOutcome;
+        match outcome {
+            FriendHandshakeOutcome::NewlyAccepted => {
+                let _ = self.app_handle.emit(
+                    "friend-accepted",
+                    serde_json::json!({
+                        "from_user_id": friend_user_id.to_string(),
+                        "from_public_key": from_public_key,
+                    }),
+                );
+            }
+            FriendHandshakeOutcome::NewIncomingRequest => {
+                let _ = self.app_handle.emit(
+                    "friend-request-received",
+                    serde_json::json!({
+                        "from_user_id": friend_user_id.to_string(),
+                        "from_public_key": from_public_key,
+                        "from_node_id": from_node_id,
+                    }),
+                );
+            }
+            FriendHandshakeOutcome::AlreadyFriends | FriendHandshakeOutcome::Unchanged => {}
         }
     }
 
@@ -4912,20 +4755,30 @@ impl IrohNetwork {
             }
         }
 
-        // Watermark: newest post we hold from this friend, else 7 days ago.
-        let now = chrono::Utc::now().timestamp();
+        // Watermark: the author's posted_at (unix ms) of the newest post we
+        // hold from this friend, else 7 days ago. Both sides compare the
+        // AUTHOR's signed clock, never one device's local save time.
+        let now = chrono::Utc::now();
         let since = self
             .db
             .newest_post_time_from_author(friend_user_id)
             .ok()
             .flatten()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-            .map(|dt| dt.timestamp())
-            .unwrap_or(now - 7 * 24 * 3600);
+            .unwrap_or(now.timestamp_millis() - 7 * 24 * 3600 * 1000);
+
+        // Also ask for anything WE wrote that this device doesn't hold yet
+        // (all of it, on a device restored from the recovery phrase)
+        let mine_since = self
+            .db
+            .newest_own_authored_at(self.user_id)
+            .ok()
+            .flatten()
+            .unwrap_or(0);
 
         let payload = super::crypto::ContentPayload::FriendSyncRequest {
             since,
-            sent_at: now,
+            mine_since: Some(mine_since),
+            sent_at: now.timestamp(),
         };
         if let Err(e) = self
             .publish_sealed(
@@ -4948,12 +4801,25 @@ impl IrohNetwork {
         }
     }
 
-    /// Answer a friend's FriendSyncRequest: re-send our recent posts (authored
-    /// after `since`) sealed to them, flagged is_backfill so they render
-    /// silently, plus the comments and reactions we authored in the same
-    /// window (sent as the same payload types the live path uses, so the
-    /// receiving handlers are shared). Only accepted friends are answered.
-    async fn resend_posts_to_friend(&self, requester_public_key: &str, since: i64) {
+    /// Answer a friend's FriendSyncRequest. Only accepted friends are answered.
+    ///
+    /// 1. Our own content posted after `since` - the catch-up for posts,
+    ///    comments and reactions they missed while offline.
+    /// 2. When `mine_since` is set: the content THEY wrote that we hold,
+    ///    posted after it - their posts, their comments and reactions, and our
+    ///    conversation with them. This is how a device restored from the
+    ///    recovery phrase gets its content back, and how a user's devices
+    ///    converge through their friends.
+    ///
+    /// Everything goes out with the authorship stored at creation - the
+    /// author's original signature and posted_at, never re-stamped - so the
+    /// requester verifies each item against the author's key whoever sends it.
+    async fn resend_posts_to_friend(
+        &self,
+        requester_public_key: &str,
+        since: i64,
+        mine_since: Option<i64>,
+    ) {
         let requester_id = super::types::SqliteUuid::from_public_key(requester_public_key);
         if requester_id == self.user_id || !self.is_accepted_friend(requester_id).await {
             println!("[BACKFILL] Ignoring sync request from non-friend");
@@ -4963,68 +4829,71 @@ impl IrohNetwork {
             println!("[BACKFILL] No encryption key for requester - cannot backfill");
             return;
         };
+        let recipients = [requester_key];
 
-        let since_rfc3339 = chrono::DateTime::from_timestamp(since, 0)
-            .unwrap_or_else(chrono::Utc::now)
-            .to_rfc3339();
-        // Cap the responses so a long-absent friend can't pull an unbounded feed
-        let posts = match self
+        // Caps keep a long-absent friend from pulling an unbounded feed; a
+        // restore hands back more, since it is rebuilding a whole history
+        self.send_authored_content(self.user_id, since, (30, 100, 100), &recipients)
+            .await;
+        if let Some(mine_since) = mine_since {
+            self.send_authored_content(requester_id, mine_since, (200, 300, 300), &recipients)
+                .await;
+            self.hand_back_conversation(requester_id, mine_since, &recipients)
+                .await;
+        }
+    }
+
+    /// Send `recipients` the posts, comments and reactions `author_id` wrote
+    /// after `since_ms` that we hold, as the same payloads the live paths
+    /// send, each with its stored authorship. `limits` = (posts, comments,
+    /// reactions). Posts are flagged is_backfill so they render silently.
+    async fn send_authored_content(
+        &self,
+        author_id: super::types::SqliteUuid,
+        since_ms: i64,
+        limits: (i64, i64, i64),
+        recipients: &[String],
+    ) {
+        let posts = self
             .db
-            .get_authored_posts_since(self.user_id, &since_rfc3339, 30)
-        {
-            Ok(p) => p,
-            Err(e) => {
+            .get_authored_posts_since(author_id, since_ms, limits.0)
+            .unwrap_or_else(|e| {
                 println!("[BACKFILL] Failed to gather posts: {}", e);
-                return;
-            }
-        };
-        let comments = match self
+                vec![]
+            });
+        let comments = self
             .db
-            .get_authored_comments_since(self.user_id, &since_rfc3339, 100)
-        {
-            Ok(c) => c,
-            Err(e) => {
+            .get_authored_comments_since(author_id, since_ms, limits.1)
+            .unwrap_or_else(|e| {
                 println!("[BACKFILL] Failed to gather comments: {}", e);
                 vec![]
-            }
-        };
-        let reactions =
-            match self
-                .db
-                .get_authored_reactions_since(self.user_id, &since_rfc3339, 100)
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    println!("[BACKFILL] Failed to gather reactions: {}", e);
-                    vec![]
-                }
-            };
+            });
+        let reactions = self
+            .db
+            .get_authored_reactions_since(author_id, since_ms, limits.2)
+            .unwrap_or_else(|e| {
+                println!("[BACKFILL] Failed to gather reactions: {}", e);
+                vec![]
+            });
         if posts.is_empty() && comments.is_empty() && reactions.is_empty() {
             return;
         }
         println!(
-            "[BACKFILL] Re-sending {} post(s), {} comment(s), {} reaction(s) to friend {}",
+            "[BACKFILL] Sending {} post(s), {} comment(s), {} reaction(s) by {}",
             posts.len(),
             comments.len(),
             reactions.len(),
-            requester_id
+            author_id
         );
-
-        // The original timestamps ride inside the payloads' sent_at so the
-        // receiver orders backfilled content correctly
-        let rfc3339_to_unix = |ts: &str| {
-            chrono::DateTime::parse_from_rfc3339(ts)
-                .map(|dt| dt.timestamp())
-                .unwrap_or_else(|_| chrono::Utc::now().timestamp())
-        };
 
         let node_id = self
             .our_addr_strings()
             .await
             .map(|(id, _)| id)
             .unwrap_or_default();
-        let recipients = [requester_key];
-        for (post_id, content) in posts {
+        // Oldest first, so a comment's post (and a reply's parent) arrives
+        // before it
+        for (post_id, content, authorship) in posts.into_iter().rev() {
             // Rebuild blob references from the persisted attachment bytes -
             // the original refs aren't persisted, and resending with empty
             // refs dropped the post's media entirely. Failures are logged by
@@ -5036,40 +4905,109 @@ impl IrohNetwork {
                 content,
                 node_id: node_id.clone(),
                 blob_refs,
-                sent_at: chrono::Utc::now().timestamp(),
+                authorship,
                 is_backfill: true,
             };
-            if let Err(e) = self.publish_sealed(&payload, &recipients).await {
-                println!("[BACKFILL] Failed to re-send post {}: {}", post_id, e);
+            if let Err(e) = self.publish_sealed(&payload, recipients).await {
+                println!("[BACKFILL] Failed to send post {}: {}", post_id, e);
             }
         }
-        for (comment_id, post_id, content, parent_comment_id, created_at) in comments {
-            // Same payload the live comment publish path builds; the payload
-            // has no backfill flag, and the receiver dedups by comment id
+        for (comment_id, post_id, content, parent_comment_id, authorship) in
+            comments.into_iter().rev()
+        {
+            // Same payload the live comment publish path builds; the
+            // receiver dedups by comment id
             let payload = super::crypto::ContentPayload::PostComment {
                 comment_id: comment_id.to_string(),
                 post_id: post_id.to_string(),
                 content,
                 parent_comment_id: parent_comment_id.map(|id| id.to_string()),
-                sent_at: rfc3339_to_unix(&created_at),
+                authorship,
             };
-            if let Err(e) = self.publish_sealed(&payload, &recipients).await {
-                println!("[BACKFILL] Failed to re-send comment {}: {}", comment_id, e);
+            if let Err(e) = self.publish_sealed(&payload, recipients).await {
+                println!("[BACKFILL] Failed to send comment {}: {}", comment_id, e);
             }
         }
-        for (post_id, emoji, created_at) in reactions {
-            // Only reactions that still exist are stored, so backfill is
-            // always an "add"; removals were broadcast live
+        for (post_id, emoji, authorship) in reactions {
+            // Only reactions that still exist are stored, so these are always
+            // an "add"; removals were broadcast live
             let payload = super::crypto::ContentPayload::PostReaction {
                 post_id: post_id.to_string(),
                 emoji,
                 action: "add".to_string(),
-                sent_at: rfc3339_to_unix(&created_at),
+                authorship,
             };
-            if let Err(e) = self.publish_sealed(&payload, &recipients).await {
+            if let Err(e) = self.publish_sealed(&payload, recipients).await {
                 println!(
-                    "[BACKFILL] Failed to re-send reaction on post {}: {}",
+                    "[BACKFILL] Failed to send reaction on post {}: {}",
                     post_id, e
+                );
+            }
+        }
+    }
+
+    /// Hand our conversation with `friend_id` (posted after `since_ms`) back
+    /// to them after they restore. Messages they wrote to us are stored
+    /// encrypted to OUR key, so we decrypt and send the plaintext; messages we
+    /// wrote to them are stored encrypted to THEIR key, which we cannot read,
+    /// so that ciphertext goes as-is for them to decrypt. Either way the
+    /// author's signature over the plaintext travels unchanged.
+    async fn hand_back_conversation(
+        &self,
+        friend_id: super::types::SqliteUuid,
+        since_ms: i64,
+        recipients: &[String],
+    ) {
+        let messages = match self
+            .db
+            .get_conversation_since(self.user_id, friend_id, since_ms, 500)
+        {
+            Ok(m) => m,
+            Err(e) => {
+                println!("[BACKFILL] Failed to gather conversation: {}", e);
+                return;
+            }
+        };
+        if messages.is_empty() {
+            return;
+        }
+        let our_encryption_key = match self.db.get_user_encryption_private_key(self.user_id) {
+            Ok(Some(k)) => k,
+            _ => {
+                println!("[BACKFILL] No encryption key - cannot hand back conversation");
+                return;
+            }
+        };
+        println!(
+            "[BACKFILL] Handing back {} message(s) to {}",
+            messages.len(),
+            friend_id
+        );
+        for message in messages {
+            let they_wrote_it = message.sender_id == friend_id;
+            let (content, content_sealed_to_recipient) = if they_wrote_it {
+                match Database::decrypt_message(&message.at_rest_content, "", &our_encryption_key) {
+                    Ok(plaintext) => (plaintext, false),
+                    Err(e) => {
+                        println!("[BACKFILL] Skipping message {}: {}", message.id, e);
+                        continue;
+                    }
+                }
+            } else {
+                (message.at_rest_content, true)
+            };
+            let payload = super::crypto::ContentPayload::DirectMessage {
+                message_id: message.id.to_string(),
+                content,
+                thread_id: message.thread_id,
+                recipient_public_key: message.recipient_public_key,
+                authorship: message.authorship,
+                content_sealed_to_recipient,
+            };
+            if let Err(e) = self.publish_sealed(&payload, recipients).await {
+                println!(
+                    "[BACKFILL] Failed to hand back message {}: {}",
+                    message.id, e
                 );
             }
         }

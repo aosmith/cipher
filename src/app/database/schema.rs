@@ -74,6 +74,8 @@ pub fn create_tables(conn: &Connection) -> SqliteResult<()> {
             pinned BOOLEAN DEFAULT 0,
             shared_post_id BLOB,
             share_comment TEXT,
+            posted_at INTEGER NOT NULL DEFAULT 0,
+            author_signature TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             FOREIGN KEY (user_id) REFERENCES users (id)
@@ -115,6 +117,8 @@ pub fn create_tables(conn: &Connection) -> SqliteResult<()> {
             thread_id BLOB,
             disappear_after_seconds INTEGER,
             disappears_at TEXT,
+            posted_at INTEGER NOT NULL DEFAULT 0,
+            author_signature TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             edited_at TEXT,
@@ -160,6 +164,8 @@ pub fn create_tables(conn: &Connection) -> SqliteResult<()> {
             post_id BLOB NOT NULL,
             user_id BLOB NOT NULL,
             emoji TEXT NOT NULL,
+            posted_at INTEGER NOT NULL DEFAULT 0,
+            author_signature TEXT,
             created_at TEXT NOT NULL,
             FOREIGN KEY (post_id) REFERENCES posts (id) ON DELETE CASCADE,
             FOREIGN KEY (user_id) REFERENCES users (id),
@@ -176,6 +182,8 @@ pub fn create_tables(conn: &Connection) -> SqliteResult<()> {
             user_id BLOB NOT NULL,
             content TEXT NOT NULL,
             parent_comment_id BLOB,
+            posted_at INTEGER NOT NULL DEFAULT 0,
+            author_signature TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             FOREIGN KEY (post_id) REFERENCES posts (id) ON DELETE CASCADE,
@@ -539,6 +547,14 @@ pub fn run_migrations(conn: &Connection) -> SqliteResult<()> {
     // Migration: messages.edited_at - previously queried by get_message_thread but
     // never created, so that query always failed with "no such column".
     add_column_if_missing(conn, "messages", "edited_at", "TEXT")?;
+
+    // Authored content: the author's signed posted_at (unix ms, what the UI
+    // shows and sorts by) and the author's signature over the item. created_at
+    // stays "when this device saved the row".
+    for table in ["posts", "post_comments", "post_reactions", "messages"] {
+        add_column_if_missing(conn, table, "posted_at", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(conn, table, "author_signature", "TEXT")?;
+    }
 
     Ok(())
 }

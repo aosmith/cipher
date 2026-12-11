@@ -239,6 +239,7 @@ pub async fn iroh_subscribe_friend(
 /// GLOBAL MESH: Message broadcast to all, only recipient can decrypt
 #[tauri::command]
 pub async fn iroh_send_message(
+    message_id: SqliteUuid,
     to_user_id: SqliteUuid,
     _to_public_key: String, // Kept for API compat; recipient resolved by user id
     encrypted_content: String,
@@ -255,8 +256,6 @@ pub async fn iroh_send_message(
         .ok_or("Iroh not initialized")?
         .clone();
 
-    let message_id = uuid::Uuid::new_v4().to_string();
-
     // DMs are sealed to the recipient's encryption key. The old plaintext
     // DirectMessage broadcast the sender/recipient pair and timing to the
     // whole mesh even though the content was encrypted.
@@ -272,11 +271,30 @@ pub async fn iroh_send_message(
         .filter(|k| !k.is_empty())
         .ok_or("Recipient's encryption key is unknown - wait for their presence or re-add them")?;
 
+    // Send the message exactly as it was saved and signed: same id, thread,
+    // recipient and author signature on every device. The plaintext comes
+    // from the composer (the stored copy is encrypted at rest); it must be
+    // what the author signature covers.
+    let (recipient_public_key, thread_id, authorship) = db
+        .get_message_for_send(message_id)
+        .map_err(|e| format!("Failed to load message {}: {}", message_id, e))?;
+    if SqliteUuid::from_public_key(&recipient_public_key) != to_user_id {
+        return Err("Message recipient does not match".to_string());
+    }
+    if !authorship.verifies(&crate::app::crypto::Authored::DirectMessage {
+        message_id: &message_id.to_string(),
+        recipient_public_key: &recipient_public_key,
+        content: &encrypted_content,
+    }) {
+        return Err("Message content does not match its signature".to_string());
+    }
     let payload = crate::app::crypto::ContentPayload::DirectMessage {
-        message_id: message_id.clone(),
+        message_id: message_id.to_string(),
         content: encrypted_content,
-        thread_id: None,
-        sent_at: chrono::Utc::now().timestamp(),
+        thread_id,
+        recipient_public_key,
+        authorship,
+        content_sealed_to_recipient: false,
     };
 
     with_timeout!(
@@ -284,14 +302,14 @@ pub async fn iroh_send_message(
         network.publish_sealed(&payload, std::slice::from_ref(&recipient_encryption_key))
     )?;
 
-    Ok(message_id)
+    Ok(message_id.to_string())
 }
 
 /// Publish a post to the global mesh
 /// PHASE 2: Encrypts post with sealed boxes for each friend
 #[tauri::command]
 pub async fn iroh_publish_post(
-    content: String,
+    _content: String, // Kept for API compat; the stored (signed) post is sent
     post_id: SqliteUuid,
     db: State<'_, Database>,
 ) -> Result<String, String> {
@@ -390,12 +408,19 @@ pub async fn iroh_publish_post(
 
     // CRITICAL: Use signing public key (Ed25519) for sender identification, NOT encryption key (X25519)
     // The encryption key is only used for creating the sealed boxes
+    // Send the post as stored: its content and the posted_at it was signed
+    // with at creation (the signature is deterministic, so it is identical)
+    let post = db
+        .get_shared_post(post_id)
+        .map_err(|e| format!("Failed to load post: {}", e))?
+        .ok_or("Post not found")?;
     let envelope = crate::app::crypto::GossipEnvelope::new_post(
         &network.public_key,
         &post_id.to_string(),
-        &content,
+        &post.content,
         &node_id,
         &blob_refs,
+        post.posted_at,
         &friend_encryption_keys,
         &our_signing_private_key,
     )
@@ -475,6 +500,11 @@ pub async fn iroh_publish_post_comment(
 
     // Create sealed envelope
     // CRITICAL: Use signing public key (Ed25519) for sender identification, NOT encryption key (X25519)
+    // Same posted_at the comment was signed with at creation
+    let posted_at = db
+        .comment_posted_at(comment_id)
+        .map_err(|e| format!("Failed to load comment: {}", e))?
+        .ok_or("Comment not found")?;
     let envelope = crate::app::crypto::GossipEnvelope::new_post_comment(
         &network.public_key,
         &comment_id.to_string(),
@@ -484,6 +514,7 @@ pub async fn iroh_publish_post_comment(
             .as_ref()
             .map(|id| id.to_string())
             .as_deref(),
+        posted_at,
         &friend_encryption_keys,
         &our_signing_private_key,
     )
@@ -544,11 +575,21 @@ pub async fn iroh_publish_post_reaction(
 
     // Create sealed envelope
     // CRITICAL: Use signing public key (Ed25519) for sender identification, NOT encryption key (X25519)
+    // An "add" carries the posted_at it was signed with at creation; a
+    // "remove" is a new statement by the author, signed now
+    let posted_at = if action == "add" {
+        db.reaction_posted_at(post_id, network.user_id, &emoji)
+            .map_err(|e| format!("Failed to load reaction: {}", e))?
+            .ok_or("Reaction not found")?
+    } else {
+        crate::app::crypto::now_millis()
+    };
     let envelope = crate::app::crypto::GossipEnvelope::new_post_reaction(
         &network.public_key,
         &post_id.to_string(),
         &emoji,
         &action,
+        posted_at,
         &friend_encryption_keys,
         &our_signing_private_key,
     )
@@ -981,7 +1022,11 @@ pub async fn iroh_add_friend_by_public_key(
         }
     };
 
-    // 1. Create stub user in database (if not exists)
+    // 1. Create stub user in database (if not exists). Scanning a fresh invite
+    // from someone we already know means they may have restored or reinstalled:
+    // their old rotating pre-key is gone with that install, so forget ours of
+    // it and seal to the identity key in the invite until they announce a new
+    // one (prekey_updated_at is kept, so a replayed old key is still refused).
     println!(
         "[IROH] Creating stub user in database with name: {}",
         verified_display_name
@@ -994,6 +1039,7 @@ pub async fn iroh_add_friend_by_public_key(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(public_key) DO UPDATE SET
             encryption_public_key = COALESCE(excluded.encryption_public_key, encryption_public_key),
+            prekey_public = NULL,
             updated_at = excluded.updated_at",
             rusqlite::params![
                 friend_user_id,

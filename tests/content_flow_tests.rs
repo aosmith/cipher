@@ -600,7 +600,11 @@ mod tests {
             content: "Hello, encrypted world!".to_string(),
             node_id: "test-node-id".to_string(),
             blob_refs: vec![],
-            sent_at: 1_700_000_000,
+            authorship: app::crypto::Authorship {
+                author_public_key: sender_pub.clone(),
+                posted_at: 1_700_000_000_000,
+                signature: String::new(),
+            },
             is_backfill: false,
         };
 
@@ -615,6 +619,7 @@ mod tests {
             content,
             "test-node-id",
             &[],
+            1_700_000_000_000,
             &[pub_key.clone()],
             &sender_priv,
         )
@@ -647,6 +652,7 @@ mod tests {
             &post_id,
             "Great post!",
             None,
+            1_700_000_000_000,
             &[pub_key.clone()],
             &sender_priv,
         )
@@ -684,6 +690,7 @@ mod tests {
             &post_id,
             "👍",
             "add",
+            1_700_000_000_000,
             &[pub_key.clone()],
             &sender_priv,
         )
@@ -727,6 +734,7 @@ mod tests {
             "Secret message for friends",
             "test-node-id",
             &[],
+            1_700_000_000_000,
             &recipient_keys,
             &sender_priv,
         )
@@ -769,6 +777,7 @@ mod tests {
             "Secret message",
             "test-node-id",
             &[],
+            1_700_000_000_000,
             &recipient_keys,
             &sender_priv,
         )
@@ -793,6 +802,7 @@ mod tests {
             "Secret message",
             "test-node-id",
             &[],
+            1_700_000_000_000,
             &recipient_keys,
             &sender_priv,
         )
@@ -816,6 +826,7 @@ mod tests {
             unicode_content,
             "test-node-id",
             &[],
+            1_700_000_000_000,
             &[alice_pub.clone()],
             &sender_priv,
         )
@@ -845,6 +856,7 @@ mod tests {
             &large_content,
             "test-node-id",
             &[],
+            1_700_000_000_000,
             &[alice_pub.clone()],
             &sender_priv,
         )
@@ -876,6 +888,7 @@ mod tests {
             &post_id,
             "Nested reply!",
             Some(parent_id.as_str()),
+            1_700_000_000_000,
             &[alice_pub.clone()],
             &sender_priv,
         )
@@ -913,6 +926,7 @@ mod tests {
             &post_id,
             "❤️",
             "add",
+            1_700_000_000_000,
             &[alice_pub.clone()],
             &sender_priv,
         )
@@ -948,6 +962,7 @@ mod tests {
             &post_id,
             "👎",
             "remove",
+            1_700_000_000_000,
             &[alice_pub.clone()],
             &sender_priv,
         )

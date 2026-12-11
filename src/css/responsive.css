@@ -204,9 +204,13 @@
         padding: var(--spacing-xl) var(--desktop-padding);
     }
 
+    /* No height override here: .container is position:fixed at the top and
+       the bottom tab bar is fixed to the bottom of the viewport, so the
+       container must fill the viewport. Shrinking it by the body padding left
+       a bar-sized empty band above the tab bar - most visibly on phones in
+       landscape, which are wide enough to match this desktop query. */
     .container {
         margin: 0 auto;
-        height: calc(100vh - var(--spacing-xl) * 2);
     }
 
     .dashboard .text-center h2 {

@@ -12,6 +12,12 @@ pub struct Post {
     pub pinned: bool,
     pub shared_post_id: Option<SqliteUuid>,
     pub share_comment: Option<String>,
+    /// When the author posted it: the AUTHOR's clock, unix milliseconds,
+    /// covered by `author_signature`. What the UI shows and sorts by.
+    pub posted_at: i64,
+    /// The author's Ed25519 signature over the item and `posted_at`, verified
+    /// against the identity key we hold for the author.
+    pub author_signature: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -24,6 +30,12 @@ pub struct PostReaction {
     pub user_id: SqliteUuid,
     pub display_name: Option<String>,
     pub emoji: String,
+    /// When the author posted it: the AUTHOR's clock, unix milliseconds,
+    /// covered by `author_signature`. What the UI shows and sorts by.
+    pub posted_at: i64,
+    /// The author's Ed25519 signature over the item and `posted_at`, verified
+    /// against the identity key we hold for the author.
+    pub author_signature: Option<String>,
     pub created_at: String,
 }
 
@@ -37,6 +49,12 @@ pub struct PostComment {
     pub public_key: Option<String>,
     pub content: String,
     pub parent_comment_id: Option<SqliteUuid>,
+    /// When the author posted it: the AUTHOR's clock, unix milliseconds,
+    /// covered by `author_signature`. What the UI shows and sorts by.
+    pub posted_at: i64,
+    /// The author's Ed25519 signature over the item and `posted_at`, verified
+    /// against the identity key we hold for the author.
+    pub author_signature: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

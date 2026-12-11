@@ -25,6 +25,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
+use super::authorship::{Authored, Authorship};
 use crate::app::database::Database;
 use crate::app::types::{BlobReference, MediaAttachmentWithData, SqliteUuid};
 
@@ -69,11 +70,11 @@ pub struct DecryptedEnvelope {
 
 /// The actual content inside a sealed envelope
 ///
-/// Variants carry a `sent_at` timestamp INSIDE the ciphertext: the envelope's
-/// outer `timestamp` is coarsened to the hour (it only exists for purging), so
-/// precise send times are not visible to mesh observers. `sent_at` defaults to
-/// 0 when decoding messages from older clients - fall back to the envelope
-/// timestamp in that case.
+/// Precise times travel INSIDE the ciphertext: the envelope's outer
+/// `timestamp` is coarsened to the hour (it only exists for purging), so
+/// precise times are not visible to mesh observers. Authored content (posts,
+/// comments, reactions, direct messages) carries the author's signed
+/// `posted_at` in its `authorship`; other variants carry a `sent_at`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ContentPayload {
     Post {
@@ -81,8 +82,9 @@ pub enum ContentPayload {
         content: String,
         node_id: String,               // Sender's NodeId for blob fetching
         blob_refs: Vec<BlobReference>, // Attachments stored as blobs
-        #[serde(default)]
-        sent_at: i64,
+        /// Author, author's posted_at and signature. Required: an item that
+        /// does not verify against it is dropped on receipt.
+        authorship: Authorship,
         /// True when this is a catch-up re-send (a friend came back online and
         /// asked for posts they missed). Backfilled posts render into the feed
         /// silently - no toast - so reconnecting doesn't spam notifications.
@@ -90,12 +92,19 @@ pub enum ContentPayload {
         is_backfill: bool,
     },
     DirectMessage {
-        #[serde(default)]
         message_id: String,
         content: String,
         thread_id: Option<SqliteUuid>,
+        /// Who the author wrote it to. Signed, so a message handed back during
+        /// a restore lands in the right conversation.
+        recipient_public_key: String,
+        authorship: Authorship,
+        /// True only when a friend hands back, during a restore, a message
+        /// THEY wrote to us: they keep it encrypted at rest to our key and
+        /// cannot read it, so `content` is that ciphertext and we decrypt it
+        /// (with the key our recovery phrase restores) before verifying.
         #[serde(default)]
-        sent_at: i64,
+        content_sealed_to_recipient: bool,
     },
     /// Friend request, sealed to the target's encryption key (from their
     /// invite QR). Sender identity/authenticity comes from the envelope
@@ -140,6 +149,8 @@ pub enum ContentPayload {
     CommunityPost {
         community_id: String,
         community_name: String,
+        /// The post's id: the same signed post on every member's device
+        post_id: String,
         content: String,
         /// Legacy embedded attachments from older senders. Kept so old
         /// envelopes still deserialize - new senders always send None and
@@ -152,8 +163,9 @@ pub enum ContentPayload {
         #[serde(default)]
         blob_refs: Vec<BlobReference>,
         show_in_main_feed: bool,
-        #[serde(default)]
-        sent_at: i64,
+        /// The author's signature over the post and its posted_at - the same
+        /// authorship a regular post carries
+        authorship: Authorship,
     },
     /// Notification that a new member joined a community
     CommunityMemberAdded {
@@ -168,16 +180,14 @@ pub enum ContentPayload {
         post_id: String,
         content: String,
         parent_comment_id: Option<String>,
-        #[serde(default)]
-        sent_at: i64,
+        authorship: Authorship,
     },
     /// A reaction on a post
     PostReaction {
         post_id: String,
         emoji: String,
         action: String, // "add" or "remove"
-        #[serde(default)]
-        sent_at: i64,
+        authorship: Authorship,
     },
     /// Device sync data (posts, messages, friends), sealed to the user's OWN
     /// encryption key - both devices derive the same keypair from the recovery
@@ -190,12 +200,19 @@ pub enum ContentPayload {
     },
     /// Catch-up request sent to a friend when they come back online. Gossip is
     /// fire-and-forget, so posts made while we were offline are otherwise lost;
-    /// this asks the friend to re-send their posts authored since `since`
-    /// (unix seconds). Sealed to the friend and answered only for accepted
+    /// this asks the friend to re-send their posts posted after `since` (the
+    /// author's posted_at, unix milliseconds). Sealed to the friend and answered only for accepted
     /// friendships. The response is ordinary sealed Post envelopes flagged
     /// is_backfill, deduplicated by post id on receipt.
     FriendSyncRequest {
         since: i64,
+        /// Also hand back content the REQUESTER wrote that they don't have,
+        /// posted after this (the requester's newest own posted_at, unix ms;
+        /// 0 on a freshly restored device). Each item comes back with its
+        /// original author signature, which the requester verifies against
+        /// its own identity key. None asks only for the friend's content.
+        #[serde(default)]
+        mine_since: Option<i64>,
         #[serde(default)]
         sent_at: i64,
     },
@@ -404,21 +421,29 @@ impl GossipEnvelope {
     }
 
     /// Create a new envelope for a post, encrypted for all friends
+    #[allow(clippy::too_many_arguments)]
     pub fn new_post(
         sender_public_key: &str,
         post_id: &str,
         content: &str,
         node_id: &str,
         blob_refs: &[BlobReference],
+        posted_at: i64,
         friend_public_keys: &[String],
         sender_signing_private_key: &str,
     ) -> Result<Self, String> {
+        let authorship = Authorship::sign(
+            sender_signing_private_key,
+            sender_public_key,
+            posted_at,
+            &Authored::Post { post_id, content },
+        )?;
         let payload = ContentPayload::Post {
             post_id: post_id.to_string(),
             content: content.to_string(),
             node_id: node_id.to_string(),
             blob_refs: blob_refs.to_vec(),
-            sent_at: chrono::Utc::now().timestamp(),
+            authorship,
             is_backfill: false,
         };
         Self::seal(
@@ -435,22 +460,31 @@ impl GossipEnvelope {
         sender_public_key: &str,
         community_id: &str,
         community_name: &str,
+        post_id: &str,
         content: &str,
         node_id: &str,
         blob_refs: &[BlobReference],
         show_in_main_feed: bool,
+        posted_at: i64,
         member_public_keys: &[String],
         sender_signing_private_key: &str,
     ) -> Result<Self, String> {
+        let authorship = Authorship::sign(
+            sender_signing_private_key,
+            sender_public_key,
+            posted_at,
+            &Authored::Post { post_id, content },
+        )?;
         let payload = ContentPayload::CommunityPost {
             community_id: community_id.to_string(),
             community_name: community_name.to_string(),
+            post_id: post_id.to_string(),
             content: content.to_string(),
             attachments: None,
             node_id: node_id.to_string(),
             blob_refs: blob_refs.to_vec(),
             show_in_main_feed,
-            sent_at: chrono::Utc::now().timestamp(),
+            authorship,
         };
         Self::seal(
             &payload,
@@ -485,21 +519,34 @@ impl GossipEnvelope {
     }
 
     /// Create a new envelope for a post comment, encrypted for all friends
+    #[allow(clippy::too_many_arguments)]
     pub fn new_post_comment(
         sender_public_key: &str,
         comment_id: &str,
         post_id: &str,
         content: &str,
         parent_comment_id: Option<&str>,
+        posted_at: i64,
         friend_public_keys: &[String],
         sender_signing_private_key: &str,
     ) -> Result<Self, String> {
+        let authorship = Authorship::sign(
+            sender_signing_private_key,
+            sender_public_key,
+            posted_at,
+            &Authored::Comment {
+                comment_id,
+                post_id,
+                parent_comment_id,
+                content,
+            },
+        )?;
         let payload = ContentPayload::PostComment {
             comment_id: comment_id.to_string(),
             post_id: post_id.to_string(),
             content: content.to_string(),
             parent_comment_id: parent_comment_id.map(|s| s.to_string()),
-            sent_at: chrono::Utc::now().timestamp(),
+            authorship,
         };
         Self::seal(
             &payload,
@@ -515,14 +562,25 @@ impl GossipEnvelope {
         post_id: &str,
         emoji: &str,
         action: &str,
+        posted_at: i64,
         friend_public_keys: &[String],
         sender_signing_private_key: &str,
     ) -> Result<Self, String> {
+        let authorship = Authorship::sign(
+            sender_signing_private_key,
+            sender_public_key,
+            posted_at,
+            &Authored::Reaction {
+                post_id,
+                emoji,
+                action,
+            },
+        )?;
         let payload = ContentPayload::PostReaction {
             post_id: post_id.to_string(),
             emoji: emoji.to_string(),
             action: action.to_string(),
-            sent_at: chrono::Utc::now().timestamp(),
+            authorship,
         };
         Self::seal(
             &payload,
@@ -805,6 +863,7 @@ mod tests {
             "Secret message for friends only",
             "test-node-id",
             &[],
+            1_700_000_000_000,
             &recipient_pub_keys,
             &sender_priv,
         )
@@ -840,6 +899,7 @@ mod tests {
             "content",
             "n",
             &[],
+            1_700_000_000_000,
             &recipients,
             &sender_priv,
         )
@@ -882,6 +942,7 @@ mod tests {
             "I definitely wrote this - victim",
             "node",
             &[],
+            1_700_000_000_000,
             &[recipient_pub],
             &attacker_priv, // actually signed by the attacker
         )
@@ -904,6 +965,7 @@ mod tests {
             "content",
             "node-1",
             &[],
+            1_700_000_000_000,
             &[recipient_pub],
             &sender_priv,
         )
@@ -978,6 +1040,7 @@ mod tests {
             "sealed to pre-key",
             "n",
             &[],
+            1_700_000_000_000,
             &[prekey_pub], // sender seals to the pre-key
             &sender_priv,
         )
@@ -1095,13 +1158,16 @@ mod tests {
                 &content,
                 "node",
                 &[],
+                1_700_000_000_000,
                 &[recipient_pub.clone()],
                 &sender_priv,
             )
             .unwrap()
         };
-        let short = make("a".repeat(500));
-        let long = make("b".repeat(600));
+        // (Sized to sit inside the 2048-byte bucket together with the signed
+        // envelope and authorship overhead.)
+        let short = make("a".repeat(1100));
+        let long = make("b".repeat(1300));
 
         assert_eq!(
             short.encrypted_payload.len(),
@@ -1112,14 +1178,14 @@ mod tests {
         // Padded payloads must still decrypt cleanly
         match short.try_decrypt(&recipient_priv).unwrap().payload {
             ContentPayload::Post { content, .. } => {
-                assert_eq!(content, "a".repeat(500));
+                assert_eq!(content, "a".repeat(1100));
             }
             _ => panic!("Wrong payload type"),
         }
     }
 
     #[test]
-    fn test_envelope_timestamp_is_coarse_and_sent_at_precise() {
+    fn test_envelope_timestamp_is_coarse_and_posted_at_is_signed() {
         let (sender_pub, sender_priv) = ed25519_keypair();
         let (pub_key, priv_key) = x25519_keypair();
 
@@ -1130,6 +1196,7 @@ mod tests {
             "content",
             "node-1",
             &[],
+            1_700_000_123_456,
             &[pub_key],
             &sender_priv,
         )
@@ -1140,22 +1207,86 @@ mod tests {
         assert_eq!(envelope.timestamp % 3600, 0);
         assert!(envelope.timestamp <= after && envelope.timestamp > before - 3600);
 
-        // ...while the precise time is inside the ciphertext.
+        // ...while the author's exact posted_at is inside the ciphertext,
+        // signed by the author over this very post.
         match envelope.try_decrypt(&priv_key).unwrap().payload {
-            ContentPayload::Post { sent_at, .. } => {
-                assert!((before..=after).contains(&sent_at));
+            ContentPayload::Post {
+                post_id,
+                content,
+                authorship,
+                ..
+            } => {
+                assert_eq!(authorship.posted_at, 1_700_000_123_456);
+                assert_eq!(authorship.author_public_key, sender_pub);
+                assert!(authorship.verifies(&Authored::Post {
+                    post_id: &post_id,
+                    content: &content,
+                }));
             }
             _ => panic!("Wrong payload type"),
         }
     }
 
     #[test]
-    fn test_decode_payload_without_sent_at_defaults_to_zero() {
-        // Envelopes from older clients have no sent_at field.
-        let legacy_json = r#"{"Post":{"post_id":"p","content":"c","node_id":"n","blob_refs":[]}}"#;
-        match serde_json::from_str::<ContentPayload>(legacy_json).unwrap() {
-            ContentPayload::Post { sent_at, .. } => assert_eq!(sent_at, 0),
-            _ => panic!("Wrong payload type"),
+    fn test_authorship_rejects_any_change() {
+        let (author_pub, author_priv) = ed25519_keypair();
+        let (other_pub, _) = ed25519_keypair();
+        let item = Authored::Comment {
+            comment_id: "c1",
+            post_id: "p1",
+            parent_comment_id: None,
+            content: "hello",
+        };
+        let signed = Authorship::sign(&author_priv, &author_pub, 1_000, &item).unwrap();
+        assert!(signed.verifies(&item));
+
+        // Altered content, another item, a moved timestamp, or a claimed
+        // different author all fail.
+        assert!(!signed.verifies(&Authored::Comment {
+            comment_id: "c1",
+            post_id: "p1",
+            parent_comment_id: None,
+            content: "hellO",
+        }));
+        assert!(!signed.verifies(&Authored::Comment {
+            comment_id: "c2",
+            post_id: "p1",
+            parent_comment_id: None,
+            content: "hello",
+        }));
+        assert!(!Authorship {
+            posted_at: 2_000,
+            ..signed.clone()
         }
+        .verifies(&item));
+        assert!(!Authorship {
+            author_public_key: other_pub,
+            ..signed.clone()
+        }
+        .verifies(&item));
+
+        // Field boundaries are part of the signed bytes: moving text between
+        // adjacent fields is a different item.
+        let a = Authored::DirectMessage {
+            message_id: "m",
+            recipient_public_key: "ab",
+            content: "c",
+        };
+        let b = Authored::DirectMessage {
+            message_id: "m",
+            recipient_public_key: "a",
+            content: "bc",
+        };
+        let signed_a = Authorship::sign(&author_priv, &author_pub, 1_000, &a).unwrap();
+        assert!(signed_a.verifies(&a));
+        assert!(!signed_a.verifies(&b));
+    }
+
+    #[test]
+    fn test_content_without_authorship_does_not_decode() {
+        // Authored content must carry its author's signature; there is no
+        // unsigned fallback.
+        let unsigned = r#"{"Post":{"post_id":"p","content":"c","node_id":"n","blob_refs":[]}}"#;
+        assert!(serde_json::from_str::<ContentPayload>(unsigned).is_err());
     }
 }

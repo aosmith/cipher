@@ -150,6 +150,15 @@
     margin: 0;
 }
 
+/* The green padlock app icon beside the name (pixel art: keep edges crisp) */
+.nav-brand-icon {
+    height: 1.1em;
+    width: auto;
+    image-rendering: pixelated;
+    flex-shrink: 0;
+    margin-right: 0.3em;
+}
+
 .nav-left {
     display: flex;
     align-items: center;

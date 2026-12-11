@@ -552,10 +552,12 @@ const P2P = {
         }
     },
 
-    // Send encrypted message to a friend
-    async sendMessage(toUserId, toPublicKey, encryptedContent) {
+    // Send a saved (and author-signed) message to a friend. messageId is the
+    // saved row's id: the wire carries that exact message and signature.
+    async sendMessage(messageId, toUserId, toPublicKey, encryptedContent) {
         try {
             await TauriAPI.invoke('iroh_send_message', {
+                messageId: messageId,
                 toUserId: toUserId,
                 toPublicKey: toPublicKey,
                 encryptedContent: encryptedContent

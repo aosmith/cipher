@@ -1,6 +1,8 @@
 use chrono::Utc;
 use rusqlite::{params, Result as SqliteResult};
 
+use super::authored::{known_public_key, sign_as_local_author, verify_known_author};
+use crate::app::crypto::{now_millis, Authored, Authorship};
 use crate::app::types::{Message, MessageReaction, NotificationMessage, SqliteUuid};
 use crate::app::Database;
 
@@ -52,12 +54,14 @@ impl Database {
             None
         };
 
-        // Store the message
+        // Store the message, signed as its author over the plaintext
         let message_id = SqliteUuid::new();
+        let authorship =
+            sign_dm_as_local_author(&conn, message_id, sender_id, recipient_id, content)?;
 
         conn.execute(
-            "INSERT INTO messages (id, sender_id, recipient_id, content, encrypted, signature, disappear_after_seconds, disappears_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO messages (id, sender_id, recipient_id, content, encrypted, signature, disappear_after_seconds, disappears_at, posted_at, author_signature, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 message_id,
                 sender_id,
@@ -67,6 +71,8 @@ impl Database {
                 signature,
                 disappear_after_seconds,
                 disappears_at,
+                authorship.posted_at,
+                &authorship.signature,
                 now,
                 now
             ],
@@ -82,6 +88,8 @@ impl Database {
             thread_id: None,
             disappear_after_seconds,
             disappears_at,
+            posted_at: authorship.posted_at,
+            author_signature: Some(authorship.signature),
             created_at: now.clone(),
             updated_at: now,
             edited_at: None,
@@ -99,28 +107,40 @@ impl Database {
         Ok(message)
     }
 
-    /// Persist an incoming P2P direct message. The plaintext arrived inside a
-    /// sealed envelope (sender already authenticated); store it encrypted at
-    /// rest to the RECIPIENT's own encryption key - the same representation
-    /// messages addressed to us have when they arrive via device sync from
-    /// the sender's device (decryptable with the recipient's private key), so
-    /// the conversation view renders both sides uniformly.
+    /// Persist a direct message someone else wrote: received from its author,
+    /// or one of ours handed back by a friend during a restore. Rejected
+    /// unless `authorship` verifies against the identity key we already hold
+    /// for its author; the recipient must be a known user too. The plaintext
+    /// is stored encrypted at rest to the RECIPIENT's encryption key - the
+    /// representation the conversation view decrypts for both directions.
     /// Returns Ok(true) when inserted, Ok(false) when the message id already
     /// exists (gossip can redeliver the same envelope).
     pub fn store_received_message(
         &self,
         message_id: SqliteUuid,
-        sender_id: SqliteUuid,
-        recipient_id: SqliteUuid,
         content: &str,
         thread_id: Option<SqliteUuid>,
-        created_at_rfc3339: &str,
+        recipient_public_key: &str,
+        authorship: &Authorship,
     ) -> SqliteResult<bool> {
         let conn = self.conn.lock().unwrap();
+        let sender_id = verify_known_author(
+            &conn,
+            authorship,
+            &Authored::DirectMessage {
+                message_id: &message_id.to_string(),
+                recipient_public_key,
+                content,
+            },
+        )?;
+        let recipient_id = SqliteUuid::from_public_key(recipient_public_key);
+        if known_public_key(&conn, recipient_id)?.as_deref() != Some(recipient_public_key) {
+            return Err(super::authored::authorship_error(
+                "recipient is not a known user",
+            ));
+        }
 
-        // Encrypt to the recipient's (our own) key so the plaintext never
-        // sits in the database
-        let recipient_public_key: String = conn.query_row(
+        let recipient_encryption_key: String = conn.query_row(
             "SELECT encryption_public_key FROM users WHERE id = ?1",
             [recipient_id],
             |row| row.get("encryption_public_key"),
@@ -128,20 +148,19 @@ impl Database {
 
         // encrypt_message uses an ephemeral sender key internally; the sender
         // private key parameter is unused (we don't hold the remote sender's)
-        let encrypted_content =
-            Self::encrypt_message(content, &recipient_public_key, "").map_err(|e| {
+        let encrypted_content = Self::encrypt_message(content, &recipient_encryption_key, "")
+            .map_err(|e| {
                 rusqlite::Error::SqliteFailure(
                     rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT),
                     Some(e),
                 )
             })?;
 
-        // No signature: the sender's signature covered the sealed envelope,
-        // not this locally re-encrypted representation
+        let now = Utc::now().to_rfc3339();
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO messages
-             (id, sender_id, recipient_id, content, encrypted, signature, thread_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, sender_id, recipient_id, content, encrypted, signature, thread_id, posted_at, author_signature, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
             params![
                 message_id,
                 sender_id,
@@ -150,8 +169,9 @@ impl Database {
                 true,
                 Option::<String>::None,
                 thread_id,
-                created_at_rfc3339,
-                created_at_rfc3339,
+                authorship.posted_at,
+                &authorship.signature,
+                &now,
             ],
         )?;
 
@@ -167,8 +187,10 @@ impl Database {
                 thread_id,
                 disappear_after_seconds: None,
                 disappears_at: None,
-                created_at: created_at_rfc3339.to_string(),
-                updated_at: created_at_rfc3339.to_string(),
+                posted_at: authorship.posted_at,
+                author_signature: Some(authorship.signature.clone()),
+                created_at: now.clone(),
+                updated_at: now,
                 edited_at: None,
             };
             let notification = NotificationMessage {
@@ -183,12 +205,86 @@ impl Database {
         Ok(inserted > 0)
     }
 
+    /// A message as its author stored it, for sending: (recipient identity
+    /// key, thread_id, authorship). The wire carries this exact authorship -
+    /// the same message id, posted_at and signature on every device.
+    pub fn get_message_for_send(
+        &self,
+        message_id: SqliteUuid,
+    ) -> SqliteResult<(String, Option<SqliteUuid>, Authorship)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT r.public_key, m.thread_id, s.public_key, m.posted_at, m.author_signature
+             FROM messages m
+             JOIN users s ON s.id = m.sender_id
+             JOIN users r ON r.id = m.recipient_id
+             WHERE m.id = ?1",
+            [message_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    row.get(1)?,
+                    Authorship {
+                        author_public_key: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        posted_at: row.get(3)?,
+                        signature: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    },
+                ))
+            },
+        )
+    }
+
+    /// The conversation between `local_user_id` and `other_user_id` posted
+    /// after `since_ms`, oldest first (thread parents before replies), capped
+    /// at `limit`, for handing back to `other_user_id` after they restore.
+    /// Disappearing messages are never handed back. Each comes with the
+    /// at-rest ciphertext, the author's authorship and the recipient's key.
+    pub fn get_conversation_since(
+        &self,
+        local_user_id: SqliteUuid,
+        other_user_id: SqliteUuid,
+        since_ms: i64,
+        limit: i64,
+    ) -> SqliteResult<Vec<RestorableMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.thread_id, m.content, m.sender_id, r.public_key, s.public_key, m.posted_at, m.author_signature
+             FROM messages m
+             JOIN users s ON s.id = m.sender_id
+             JOIN users r ON r.id = m.recipient_id
+             WHERE ((m.sender_id = ?1 AND m.recipient_id = ?2) OR (m.sender_id = ?2 AND m.recipient_id = ?1))
+               AND m.posted_at > ?3
+               AND m.author_signature IS NOT NULL
+               AND m.disappear_after_seconds IS NULL
+             ORDER BY m.posted_at ASC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![local_user_id, other_user_id, since_ms, limit],
+            |row| {
+                Ok(RestorableMessage {
+                    id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    at_rest_content: row.get(2)?,
+                    sender_id: row.get(3)?,
+                    recipient_public_key: row.get(4)?,
+                    authorship: Authorship {
+                        author_public_key: row.get(5)?,
+                        posted_at: row.get(6)?,
+                        signature: row.get(7)?,
+                    },
+                })
+            },
+        )?;
+        rows.collect()
+    }
+
     pub fn get_messages_for_user(&self, user_id: SqliteUuid) -> SqliteResult<Vec<Message>> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
         let mut stmt = conn.prepare(
-            "SELECT id, sender_id, recipient_id, content, encrypted, signature, thread_id, disappear_after_seconds, disappears_at, created_at, updated_at, edited_at
-             FROM messages WHERE (sender_id = ?1 OR recipient_id = ?1) AND (disappears_at IS NULL OR disappears_at > ?2) ORDER BY created_at DESC"
+            "SELECT id, sender_id, recipient_id, content, encrypted, signature, thread_id, disappear_after_seconds, disappears_at, posted_at, author_signature, created_at, updated_at, edited_at
+             FROM messages WHERE (sender_id = ?1 OR recipient_id = ?1) AND (disappears_at IS NULL OR disappears_at > ?2) ORDER BY posted_at DESC"
         )?;
 
         let message_iter = stmt.query_map(params![user_id, &now], |row| {
@@ -202,6 +298,8 @@ impl Database {
                 thread_id: row.get("thread_id")?,
                 disappear_after_seconds: row.get("disappear_after_seconds")?,
                 disappears_at: row.get("disappears_at")?,
+                posted_at: row.get("posted_at")?,
+                author_signature: row.get("author_signature")?,
                 created_at: row.get("created_at")?,
                 updated_at: row.get("updated_at")?,
                 edited_at: row.get("edited_at")?,
@@ -333,10 +431,12 @@ impl Database {
             .map(|seconds| (Utc::now() + chrono::Duration::seconds(seconds)).to_rfc3339());
 
         let message_id = SqliteUuid::new();
+        let authorship =
+            sign_dm_as_local_author(&conn, message_id, sender_id, recipient_id, content)?;
 
         conn.execute(
-            "INSERT INTO messages (id, sender_id, recipient_id, content, encrypted, signature, thread_id, disappear_after_seconds, disappears_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO messages (id, sender_id, recipient_id, content, encrypted, signature, thread_id, disappear_after_seconds, disappears_at, posted_at, author_signature, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 message_id,
                 sender_id,
@@ -347,6 +447,8 @@ impl Database {
                 parent_message_id,
                 disappear_after_seconds,
                 disappears_at,
+                authorship.posted_at,
+                &authorship.signature,
                 now,
                 now
             ],
@@ -362,6 +464,8 @@ impl Database {
             thread_id: Some(parent_message_id),
             disappear_after_seconds,
             disappears_at,
+            posted_at: authorship.posted_at,
+            author_signature: Some(authorship.signature),
             created_at: now.clone(),
             updated_at: now,
             edited_at: None,
@@ -386,11 +490,11 @@ impl Database {
 
         // Get the original message and all replies to it
         let mut stmt = conn.prepare(
-            "SELECT id, sender_id, recipient_id, content, encrypted, signature, thread_id, disappear_after_seconds, disappears_at, created_at, updated_at, edited_at
+            "SELECT id, sender_id, recipient_id, content, encrypted, signature, thread_id, disappear_after_seconds, disappears_at, posted_at, author_signature, created_at, updated_at, edited_at
              FROM messages
              WHERE (id = ?1 OR thread_id = ?1)
                AND (disappears_at IS NULL OR disappears_at > ?2)
-             ORDER BY created_at ASC",
+             ORDER BY posted_at ASC",
         )?;
 
         let message_iter = stmt.query_map(params![thread_id, &now], |row| {
@@ -404,6 +508,8 @@ impl Database {
                 thread_id: row.get("thread_id")?,
                 disappear_after_seconds: row.get("disappear_after_seconds")?,
                 disappears_at: row.get("disappears_at")?,
+                posted_at: row.get("posted_at")?,
+                author_signature: row.get("author_signature")?,
                 created_at: row.get("created_at")?,
                 updated_at: row.get("updated_at")?,
                 edited_at: row.get("edited_at")?,
@@ -428,13 +534,13 @@ impl Database {
         // Note: This only works for unencrypted messages
         // For encrypted messages, you'd need to decrypt and search in memory
         let mut stmt = conn.prepare(
-            "SELECT id, sender_id, recipient_id, content, encrypted, signature, thread_id, disappear_after_seconds, disappears_at, created_at, updated_at, edited_at
+            "SELECT id, sender_id, recipient_id, content, encrypted, signature, thread_id, disappear_after_seconds, disappears_at, posted_at, author_signature, created_at, updated_at, edited_at
              FROM messages
              WHERE (sender_id = ?1 OR recipient_id = ?1)
                AND encrypted = 0
                AND content LIKE ?2
                AND (disappears_at IS NULL OR disappears_at > ?3)
-             ORDER BY created_at DESC",
+             ORDER BY posted_at DESC",
         )?;
 
         let message_iter = stmt.query_map(params![user_id, &search_pattern, &now], |row| {
@@ -448,6 +554,8 @@ impl Database {
                 thread_id: row.get("thread_id")?,
                 disappear_after_seconds: row.get("disappear_after_seconds")?,
                 disappears_at: row.get("disappears_at")?,
+                posted_at: row.get("posted_at")?,
+                author_signature: row.get("author_signature")?,
                 created_at: row.get("created_at")?,
                 updated_at: row.get("updated_at")?,
                 edited_at: row.get("edited_at")?,
@@ -514,16 +622,34 @@ impl Database {
             )
         })?;
 
+        // Re-sign as author over the new text, keeping the original posted_at
+        let posted_at: i64 = conn.query_row(
+            "SELECT posted_at FROM messages WHERE id = ?1",
+            [message_id],
+            |row| row.get(0),
+        )?;
+        let recipient_identity_key = known_public_key(&conn, recipient_id)?.unwrap_or_default();
+        let authorship = sign_as_local_author(
+            &conn,
+            user_id,
+            posted_at,
+            &Authored::DirectMessage {
+                message_id: &message_id.to_string(),
+                recipient_public_key: &recipient_identity_key,
+                content: new_content,
+            },
+        )?;
+
         // Persist edited_at so every read path reports the edit, not just the
         // value returned from this call
         conn.execute(
-            "UPDATE messages SET content = ?1, encrypted = 1, signature = ?2, updated_at = ?3, edited_at = ?3 WHERE id = ?4",
-            params![encrypted_content, signature, &now, message_id],
+            "UPDATE messages SET content = ?1, encrypted = 1, signature = ?2, author_signature = ?3, updated_at = ?4, edited_at = ?4 WHERE id = ?5",
+            params![encrypted_content, signature, &authorship.signature, &now, message_id],
         )?;
 
         // Fetch and return the updated message
         let mut stmt = conn.prepare(
-            "SELECT id, sender_id, recipient_id, content, encrypted, signature, thread_id, disappear_after_seconds, disappears_at, created_at, updated_at, edited_at
+            "SELECT id, sender_id, recipient_id, content, encrypted, signature, thread_id, disappear_after_seconds, disappears_at, posted_at, author_signature, created_at, updated_at, edited_at
              FROM messages WHERE id = ?1",
         )?;
 
@@ -538,6 +664,8 @@ impl Database {
                 thread_id: row.get("thread_id")?,
                 disappear_after_seconds: row.get("disappear_after_seconds")?,
                 disappears_at: row.get("disappears_at")?,
+                posted_at: row.get("posted_at")?,
+                author_signature: row.get("author_signature")?,
                 created_at: row.get("created_at")?,
                 updated_at: row.get("updated_at")?,
                 edited_at: row.get("edited_at")?,
@@ -564,4 +692,38 @@ impl Database {
         conn.execute("DELETE FROM messages WHERE id = ?1", [message_id])?;
         Ok(())
     }
+}
+
+/// Sign a new direct message as its local author, over the plaintext and the
+/// recipient's identity key, stamped with the author's clock.
+fn sign_dm_as_local_author(
+    conn: &rusqlite::Connection,
+    message_id: SqliteUuid,
+    sender_id: SqliteUuid,
+    recipient_id: SqliteUuid,
+    content: &str,
+) -> SqliteResult<Authorship> {
+    let recipient_identity_key = known_public_key(conn, recipient_id)?.unwrap_or_default();
+    sign_as_local_author(
+        conn,
+        sender_id,
+        now_millis(),
+        &Authored::DirectMessage {
+            message_id: &message_id.to_string(),
+            recipient_public_key: &recipient_identity_key,
+            content,
+        },
+    )
+}
+
+/// A stored direct message, as handed back to a friend who restored.
+#[derive(Debug, Clone)]
+pub struct RestorableMessage {
+    pub id: SqliteUuid,
+    pub thread_id: Option<SqliteUuid>,
+    /// As stored: encrypted at rest to the recipient's encryption key
+    pub at_rest_content: String,
+    pub sender_id: SqliteUuid,
+    pub recipient_public_key: String,
+    pub authorship: Authorship,
 }

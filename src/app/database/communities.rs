@@ -591,13 +591,13 @@ impl Database {
         let conn = self.conn.lock().unwrap();
 
         let mut stmt = conn.prepare(
-            "SELECT p.id, p.user_id, p.content, p.encrypted, p.pinned, p.shared_post_id, p.share_comment, p.created_at, p.updated_at,
+            "SELECT p.id, p.user_id, p.content, p.encrypted, p.pinned, p.shared_post_id, p.share_comment, p.posted_at, p.author_signature, p.created_at, p.updated_at,
                     u.display_name
              FROM posts p
              INNER JOIN community_posts cp ON p.id = cp.post_id
              LEFT JOIN users u ON p.user_id = u.id
              WHERE cp.community_id = ?1
-             ORDER BY p.created_at DESC",
+             ORDER BY p.posted_at DESC",
         )?;
 
         let posts = stmt
@@ -611,6 +611,8 @@ impl Database {
                     pinned: row.get("pinned")?,
                     shared_post_id: row.get("shared_post_id")?,
                     share_comment: row.get("share_comment")?,
+                    posted_at: row.get("posted_at")?,
+                    author_signature: row.get("author_signature")?,
                     created_at: row.get("created_at")?,
                     updated_at: row.get("updated_at")?,
                 })

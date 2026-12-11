@@ -1,5 +1,5 @@
 use chrono::Utc;
-use rusqlite::{params, Result as SqliteResult};
+use rusqlite::{params, OptionalExtension, Result as SqliteResult};
 
 use crate::app::types::{Notification, SqliteUuid};
 use crate::app::Database;
@@ -34,6 +34,63 @@ impl Database {
             read: false,
             created_at: now,
         })
+    }
+
+    /// Alert `local_user_id` that `reactor_id` reacted with `emoji` to one of
+    /// their posts. Returns None (no alert) when the post isn't theirs or they
+    /// reacted to their own post.
+    pub fn notify_reaction_on_own_post(
+        &self,
+        local_user_id: SqliteUuid,
+        post_id: SqliteUuid,
+        reactor_id: SqliteUuid,
+        emoji: &str,
+    ) -> SqliteResult<Option<Notification>> {
+        if reactor_id == local_user_id {
+            return Ok(None);
+        }
+        let (owner, content, reactor_name): (SqliteUuid, String, Option<String>) = {
+            let conn = self.conn.lock().unwrap();
+            let Some((owner, content)) = conn
+                .query_row(
+                    "SELECT user_id, content FROM posts WHERE id = ?1",
+                    params![post_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let name = conn
+                .query_row(
+                    "SELECT display_name FROM users WHERE id = ?1",
+                    params![reactor_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            (owner, content, name)
+        };
+        if owner != local_user_id {
+            return Ok(None);
+        }
+        let snippet: String = content.chars().take(60).collect();
+        let snippet = if content.chars().count() > 60 {
+            format!("{}…", snippet)
+        } else {
+            snippet
+        };
+        self.create_notification(
+            local_user_id,
+            "post_reaction",
+            &format!(
+                "{} reacted {} to your post",
+                reactor_name.unwrap_or_else(|| "A friend".to_string()),
+                emoji
+            ),
+            &snippet,
+            Some(serde_json::json!({ "postId": post_id.to_string() }).to_string()),
+        )
+        .map(Some)
     }
 
     /// Get all notifications for a user

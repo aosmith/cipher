@@ -172,12 +172,15 @@ pub async fn create_post(
     Ok(post)
 }
 
-/// Create a post with a specific ID (for syncing posts from other devices)
+/// Store a received post under its own id. `authorship` is the author's
+/// signature and posted_at exactly as received; the post is rejected unless it
+/// verifies against the identity key we hold for the author.
 #[tauri::command]
 pub async fn create_post_with_id(
     post_id: String,
     user_id: SqliteUuid,
     content: String,
+    authorship: crate::app::crypto::Authorship,
     _attachments: Option<Vec<String>>,
     db: State<'_, Database>,
 ) -> Result<Post, String> {
@@ -190,9 +193,13 @@ pub async fn create_post_with_id(
     let parsed_post_id =
         SqliteUuid::parse_str(&post_id).map_err(|e| format!("Invalid post_id: {}", e))?;
 
-    // Create the post with the specific ID
+    if SqliteUuid::from_public_key(&authorship.author_public_key) != user_id {
+        return Err("Post author does not match its signature".to_string());
+    }
+
+    // Create the post with the specific ID (verifies the author signature)
     let post = db
-        .create_post_with_id(parsed_post_id, user_id, &content, false)
+        .create_post_with_id(parsed_post_id, &content, false, &authorship)
         .map_err(|e| {
             println!("[CREATE_POST_WITH_ID] Error creating post: {}", e);
             e.to_string()
@@ -1343,6 +1350,13 @@ pub async fn delete_post(
     db.delete_post(post_id, user_id)
         .map_err(|e| e.to_string())?;
     Ok("Post deleted successfully".to_string())
+}
+
+/// This build's version (Cargo.toml, kept in step with tauri.conf.json), for
+/// the update check that compares it with the version cipher.social publishes.
+#[tauri::command]
+pub fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 // Notification commands

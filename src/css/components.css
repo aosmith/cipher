@@ -2215,3 +2215,105 @@ select.textarea {
     align-items: center;
     justify-content: center;
 }
+
+/* ===========================================
+   UPDATE BANNER (newer version on cipher.social)
+   =========================================== */
+.update-banner {
+    position: fixed;
+    top: calc(60px + var(--spacing-sm) + env(safe-area-inset-top, 0px));
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 1100;
+    width: min(560px, calc(100vw - 2 * var(--spacing-md)));
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-sm);
+    padding: var(--spacing-sm) var(--spacing-md);
+    background: var(--glass-regular);
+    backdrop-filter: blur(var(--blur-regular));
+    -webkit-backdrop-filter: blur(var(--blur-regular));
+    border: 1px solid var(--glass-regular-border);
+    border-radius: 14px;
+    box-shadow: var(--shadow-glass-sm);
+    color: var(--color-text-primary);
+    font-size: var(--font-size-sm);
+}
+
+.update-banner-text {
+    flex: 1;
+}
+
+.update-banner .update-banner-download {
+    /* Natural width even where mobile styles make .btn full-width */
+    width: auto;
+    flex: 0 0 auto;
+    padding: 6px 14px;
+    min-height: 0;
+    min-width: 0;
+}
+
+.update-banner-dismiss {
+    background: none;
+    border: none;
+    color: var(--color-text-secondary);
+    font-size: var(--font-size-base);
+    cursor: pointer;
+    padding: 4px 8px;
+    min-height: 0;
+    min-width: 0;
+}
+
+/* ===========================================
+   IMAGE ACTIONS (press and hold an image)
+   =========================================== */
+img[data-image-viewer],
+.image-viewer-img {
+    /* Our own menu replaces the platform's long-press callout */
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+}
+
+.image-action-sheet {
+    position: fixed;
+    inset: 0;
+    z-index: 3000;
+}
+
+.image-action-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+}
+
+.image-action-panel {
+    position: absolute;
+    left: 50%;
+    bottom: calc(var(--spacing-lg) + env(safe-area-inset-bottom, 0px));
+    transform: translateX(-50%);
+    width: min(420px, calc(100vw - 2 * var(--spacing-md)));
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-sm);
+}
+
+.image-action-panel button {
+    width: 100%;
+    padding: 14px;
+    border-radius: 14px;
+    border: 1px solid var(--glass-regular-border);
+    background: var(--glass-regular);
+    backdrop-filter: blur(var(--blur-regular));
+    -webkit-backdrop-filter: blur(var(--blur-regular));
+    color: var(--color-text-primary);
+    font-size: var(--font-size-base);
+    font-weight: var(--font-weight-medium);
+    cursor: pointer;
+}
+
+.image-action-panel .image-action-save {
+    font-weight: var(--font-weight-bold);
+}
+
