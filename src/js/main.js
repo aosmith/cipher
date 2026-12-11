@@ -94,6 +94,26 @@ const Utils = {
         return `<span class="${className}" style="--av-hue: ${hue}">${Utils.escapeHtml(initials)}</span>`;
     },
 
+    // Relative timestamps are rendered once, so a feed left open drifts ("1h ago"
+    // forever). Renderers stamp [data-ts] with the raw epoch; this walks the DOM
+    // and rewrites every label from it.
+    refreshRelativeTimes() {
+        document.querySelectorAll('[data-ts]').forEach(el => {
+            const ts = parseInt(el.dataset.ts, 10);
+            if (!Number.isFinite(ts)) return;
+            const label = PostInteractions.formatTimeAgo(new Date(ts));
+            if (el.textContent !== label) el.textContent = label;
+        });
+    },
+
+    // One <span> for a relative timestamp: rendered label plus the raw epoch it
+    // was derived from, so refreshRelativeTimes can recompute it as time passes.
+    timeLabel(createdAt, extraAttr) {
+        const d = new Date(createdAt);
+        if (isNaN(d.getTime())) return `<span${extraAttr ? ' ' + extraAttr : ''}></span>`;
+        return `<span data-ts="${d.getTime()}" title="${Utils.escapeHtml(d.toLocaleString())}"${extraAttr ? ' ' + extraAttr : ''}>${Utils.escapeHtml(PostInteractions.formatTimeAgo(d))}</span>`;
+    },
+
     // Sanitize a MIME type before it is embedded in a data: URL. Peers control
     // this string; anything that is not a plain type/subtype is rejected.
     safeMimeType(fileType, fallback = 'application/octet-stream') {
@@ -1725,7 +1745,6 @@ const PostInteractions = {
     // Render a single comment
     renderComment(comment, postId) {
         const isOwn = currentUser && comment.userId === currentUser.id;
-        const timeAgo = this.formatTimeAgo(new Date(comment.createdAt));
         const displayName = getDisplayName(comment.userId, comment.publicKey);
         const safeCommentId = Utils.escapeHtml(comment.id);
         const safePostId = Utils.escapeHtml(postId);
@@ -1734,7 +1753,7 @@ const PostInteractions = {
             <div class="comment" data-comment-id="${safeCommentId}" style="margin-left: ${Number(comment.depth || 0) * 20}px">
                 <div class="comment-header">
                     <span class="comment-author">${Utils.escapeHtml(displayName)}</span>
-                    <span class="comment-time">${Utils.escapeHtml(timeAgo)}</span>
+                    ${Utils.timeLabel(comment.createdAt, 'class="comment-time"')}
                 </div>
                 <div class="comment-content">${Utils.escapeHtml(comment.content)}</div>
                 <div class="comment-actions">
@@ -2487,9 +2506,6 @@ async function loadPosts() {
             postsContainer.innerHTML = postsWithData.map(post => {
                 // post.displayName and post.id both originate from peers.
                 const safePostId = Utils.escapeHtml(post.id);
-                const createdDate = new Date(post.createdAt);
-                const timeLabel = Utils.escapeHtml(PostInteractions.formatTimeAgo(createdDate));
-                const fullTimestamp = Utils.escapeHtml(createdDate.toLocaleString());
                 const isLongPost = (post.content || '').length > 380;
                 return `
                 <div class="post glass-card hover-lift-md" data-post-id="${safePostId}">
@@ -2498,7 +2514,7 @@ async function loadPosts() {
                             ${Utils.avatar(post.displayName || '?', 'post-avatar')}
                             <div class="post-id">
                                 <span class="post-author">${Utils.escapeHtml(post.displayName || 'Unknown User')}</span>
-                                <span class="post-time" title="${fullTimestamp}">${timeLabel}</span>
+                                ${Utils.timeLabel(post.createdAt, 'class="post-time"')}
                             </div>
                         </div>
                         ${post.userId === currentUser?.id ? `
@@ -2742,7 +2758,7 @@ async function viewThread(threadId) {
             <div class="thread-message">
                 <div class="post-meta">
                     ${Utils.escapeHtml(getDisplayName(message.senderId))}
-                    • <span title="${Utils.escapeHtml(new Date(message.createdAt).toLocaleString())}">${Utils.escapeHtml(PostInteractions.formatTimeAgo(new Date(message.createdAt)))}</span>
+                    • ${Utils.timeLabel(message.createdAt)}
                     ${message.encrypted ? ' • 🔒 Encrypted' : ''}
                 </div>
                 <div class="post-content">
@@ -2851,7 +2867,7 @@ async function loadFriends() {
                     ${Utils.avatar(friend.displayName, 'friend-avatar')}
                     <div class="friend-info">
                         <div class="friend-name">${Utils.escapeHtml(displayName)}</div>
-                        <div class="friend-meta">Added ${friend.createdAt ? Utils.escapeHtml(PostInteractions.formatTimeAgo(new Date(friend.createdAt))) : 'Unknown'}</div>
+                        <div class="friend-meta">${friend.createdAt ? 'Added ' + Utils.timeLabel(friend.createdAt) : 'Unknown'}</div>
                     </div>
                 </div>`;
             }).join('');
@@ -4309,6 +4325,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
         console.log('[INIT] DOMContentLoaded - Setting up event listeners');
 
+        // Keep displayed relative timestamps ticking ("just now" -> "1m ago").
+        setInterval(() => Utils.refreshRelativeTimes(), 60000);
+
         // Initialize navbar first
         if (typeof Navbar !== 'undefined') {
             console.log('[INIT] Initializing navbar component');
@@ -5347,7 +5366,7 @@ async function loadCommunityFeed(communityId) {
                         ${Utils.avatar(post.displayName || '?', 'post-avatar')}
                         <div class="post-id">
                             <span class="post-author">${Utils.escapeHtml(post.displayName || 'Unknown')}</span>
-                            <span class="post-time" title="${Utils.escapeHtml(new Date(post.createdAt).toLocaleString())}">${Utils.escapeHtml(PostInteractions.formatTimeAgo(new Date(post.createdAt)))}</span>
+                            ${Utils.timeLabel(post.createdAt, 'class="post-time"')}
                         </div>
                     </div>
                 </div>
