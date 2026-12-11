@@ -1,5 +1,16 @@
 # Cipher Release Changelog
 
+## v0.4.1 - 2026-12-11
+
+### UI
+
+- Relative timestamps now stay current. Post, comment, thread and friend-list times were
+  formatted once at render, so a feed left open could show "1h ago" for hours. Every label
+  now carries the raw epoch it was derived from, and a 60s ticker rewrites the displayed
+  text in place; the full timestamp remains on hover.
+- The feed composer no longer sits flush against the navigation bar; it now has top margin
+  so the input reads as its own row.
+
 ## v0.4.0 - 2026-12-11
 
 ### Connection Reliability
