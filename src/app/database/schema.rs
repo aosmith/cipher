@@ -556,6 +556,12 @@ pub fn run_migrations(conn: &Connection) -> SqliteResult<()> {
         add_column_if_missing(conn, table, "author_signature", "TEXT")?;
     }
 
+    // Profile pictures are author-signed like content: the signature and the
+    // author's timestamp (unix ms) travel with the picture, and only a newer
+    // one may replace what we hold.
+    add_column_if_missing(conn, "users", "profile_picture_updated_at", "INTEGER")?;
+    add_column_if_missing(conn, "users", "profile_picture_signature", "TEXT")?;
+
     Ok(())
 }
 

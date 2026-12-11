@@ -157,6 +157,10 @@
     image-rendering: pixelated;
     flex-shrink: 0;
     margin-right: 0.3em;
+    /* The lock's weight is in its body, which sits low: lift it slightly so
+       it balances optically with the text */
+    position: relative;
+    top: -0.14em;
 }
 
 .nav-left {

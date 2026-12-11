@@ -67,6 +67,7 @@ mod notifications;
 mod pending_messages;
 mod posts;
 pub mod prekeys;
+mod profile_pictures;
 mod safety;
 mod schema;
 pub mod settings;

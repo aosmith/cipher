@@ -8,7 +8,6 @@ use tauri::{Manager, State};
 // Removed WebSocket imports - now using Iroh for P2P networking
 use std::fs;
 use std::io::Write;
-use std::path::Path;
 
 // Type definitions - organized into modules
 pub mod types;
@@ -17,7 +16,6 @@ pub mod types;
 pub use types::*;
 
 // Import Uuid from the uuid crate (distinct from our types::uuid module)
-use ::uuid::Uuid;
 
 // Iroh P2P networking
 pub mod iroh_commands;
@@ -814,53 +812,6 @@ pub async fn update_user_profile(
     db: State<'_, Database>,
 ) -> Result<User, String> {
     db.update_user_profile(user_id, display_name, bio, profile_picture)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn upload_profile_picture(
-    user_id: SqliteUuid,
-    file_data: String, // base64 encoded file data
-    filename: String,
-    _file_type: String,
-    db: State<'_, Database>,
-    app_handle: tauri::AppHandle,
-) -> Result<User, String> {
-    // Must be an absolute path in the app data dir: the process cwd is "/" for
-    // a macOS .app bundle, so the old cwd-relative "uploads/profiles" could
-    // never be created.
-    let uploads_dir = app_handle
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to get app data dir: {}", e))?
-        .join("uploads")
-        .join("profiles");
-    if !uploads_dir.exists() {
-        fs::create_dir_all(&uploads_dir)
-            .map_err(|e| format!("Failed to create uploads directory: {}", e))?;
-    }
-
-    // Generate unique filename
-    let extension = Path::new(&filename)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("jpg");
-    let unique_filename = format!("profile_{}_{}.{}", user_id, Uuid::new_v4(), extension);
-    let file_path = uploads_dir.join(&unique_filename);
-
-    // Decode base64 and write file
-    let file_bytes = general_purpose::STANDARD
-        .decode(&file_data)
-        .map_err(|e| format!("Failed to decode base64: {}", e))?;
-
-    let mut file =
-        fs::File::create(&file_path).map_err(|e| format!("Failed to create file: {}", e))?;
-    file.write_all(&file_bytes)
-        .map_err(|e| format!("Failed to write file: {}", e))?;
-
-    // Update user profile with new picture path
-    let profile_picture_path = file_path.to_string_lossy().to_string();
-    db.update_user_profile(user_id, None, None, Some(profile_picture_path))
         .map_err(|e| e.to_string())
 }
 

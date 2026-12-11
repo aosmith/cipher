@@ -46,6 +46,11 @@ pub enum Authored<'a> {
         recipient_public_key: &'a str,
         content: &'a str,
     },
+    /// The author's own profile picture (a data:image URL; empty = removed).
+    /// posted_at orders updates, so an older picture can't replace a newer one.
+    ProfilePicture {
+        data_url: &'a str,
+    },
 }
 
 impl Authored<'_> {
@@ -55,6 +60,7 @@ impl Authored<'_> {
             Authored::Comment { .. } => "comment",
             Authored::Reaction { .. } => "reaction",
             Authored::DirectMessage { .. } => "direct_message",
+            Authored::ProfilePicture { .. } => "profile_picture",
         }
     }
 
@@ -82,6 +88,7 @@ impl Authored<'_> {
                 recipient_public_key,
                 content,
             } => vec![message_id, recipient_public_key, content],
+            Authored::ProfilePicture { data_url } => vec![data_url],
         }
     }
 }

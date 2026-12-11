@@ -1,5 +1,27 @@
 # Cipher Release Changelog
 
+## v0.4.4 - 2026-12-12
+
+### Profile pictures
+
+- Set a photo in Settings -> Profile ("Choose photo"); it replaces your initials
+  in the composer, on your posts and in your friends' friend lists. The app
+  crops and shrinks it to a small square on your device first.
+- Your picture is signed like your posts and sent encrypted to your friends when
+  you change it and when they catch up; they keep it only if it verifies against
+  your key, and an older picture never replaces a newer one. "Remove picture"
+  brings your initials back everywhere.
+- Removed the old Edit Profile page: it could not open, and its upload saved a
+  file path the app could not display.
+
+### Layout
+
+- Text boxes on phones (Bio, sign-up, Create Post, Add Friend) are centered
+  under their labels, matching the buttons.
+- The invite link on Add Friend is readable again (the Copy button no longer
+  squeezes it to a sliver).
+- The padlock in the top bar is aligned with the text.
+
 ## v0.4.3 - 2026-12-12
 
 Wire and schema changes: this version cannot exchange posts, comments,

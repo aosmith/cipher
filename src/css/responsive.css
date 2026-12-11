@@ -112,7 +112,9 @@
         width: calc(100% - var(--spacing-xl) * 2);
         max-width: 100%;
         min-height: 60px;
-        margin: 0;
+        /* Centered like the buttons below (same width rule, margin auto);
+           margin: 0 left every narrowed input hugging the left edge */
+        margin: 0 auto;
     }
 
     .btn {

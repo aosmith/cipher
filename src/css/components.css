@@ -2317,3 +2317,65 @@ img[data-image-viewer],
     font-weight: var(--font-weight-bold);
 }
 
+/* ===========================================
+   PROFILE PICTURES in avatar circles
+   =========================================== */
+.post-avatar.has-picture,
+.composer-avatar.has-picture,
+.friend-avatar.has-picture,
+.profile-avatar-large.has-picture {
+    background: none;
+    padding: 0;
+    overflow: hidden;
+}
+
+.has-picture > img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: 50%;
+    display: block;
+}
+
+.profile-picture-preview {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--spacing-sm);
+    margin-top: var(--spacing-md);
+}
+
+.profile-avatar-large {
+    width: 112px;
+    height: 112px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 40px;
+    font-weight: var(--font-weight-bold);
+    color: #fff;
+    background: linear-gradient(135deg, hsl(var(--av-hue, 220) 70% 55%), hsl(calc(var(--av-hue, 220) + 40) 70% 45%));
+    border: 2px solid var(--glass-regular-border);
+}
+
+.settings-photo {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--spacing-sm);
+    margin-bottom: var(--spacing-md);
+}
+
+.settings-photo .profile-picture-preview {
+    margin-top: 0;
+}
+
+
+.profile-picture-preview .profile-picture-remove {
+    width: auto;
+    margin: 0;
+    padding: 6px 16px;
+    min-height: 0;
+    font-size: var(--font-size-sm);
+}

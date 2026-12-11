@@ -313,8 +313,8 @@
                                 <div style="margin-bottom: var(--spacing-xl); padding: var(--spacing-lg); background: var(--glass-light); border-radius: var(--border-radius-md);">
                                     <label style="display: block; margin-bottom: var(--spacing-sm); color: var(--color-text-secondary);">Your Invite Link</label>
                                     <div style="display: flex; gap: var(--spacing-sm); align-items: stretch;">
-                                        <input type="text" id="myInviteLink" class="textarea" readonly style="flex: 1; font-size: var(--font-size-sm); background: var(--glass-regular);" placeholder="Loading...">
-                                        <button class="btn btn-primary" onclick="copyMyInviteLink()" style="white-space: nowrap;">Copy</button>
+                                        <input type="text" id="myInviteLink" class="textarea" readonly style="flex: 1; min-width: 0; margin: 0; font-size: var(--font-size-sm); background: var(--glass-regular);" placeholder="Loading...">
+                                        <button class="btn btn-primary" onclick="copyMyInviteLink()" style="white-space: nowrap; flex: 0 0 auto; width: auto; margin: 0;">Copy</button>
                                     </div>
                                     <p style="margin-top: var(--spacing-sm); font-size: var(--font-size-sm); color: var(--color-text-muted);">Share this link with friends to connect</p>
                                 </div>
@@ -489,6 +489,13 @@
                                         <p id="settingsDisplayName" style="margin-top: var(--spacing-xs); color: var(--color-text-primary); font-weight: 600;"></p>
                                         <p style="font-size: var(--font-size-xs); color: var(--color-text-muted); margin-top: var(--spacing-xs);">Set at account creation. Your public key is your true identity.</p>
                                     </div>
+                                    <div class="settings-photo">
+                                        <label style="color: var(--color-text-secondary); font-size: var(--font-size-xs);">Photo</label>
+                                        <div id="currentProfilePicture" class="profile-picture-preview"></div>
+                                        <input type="file" id="profilePictureUpload" accept="image/*" class="file-input" onchange="handleProfilePictureUpload(event)">
+                                        <label for="profilePictureUpload" class="file-upload-button">📷 Choose photo</label>
+                                        <p style="font-size: var(--font-size-xs); color: var(--color-text-muted);">Shown in place of your initials, to you and your friends.</p>
+                                    </div>
                                     <div style="margin-bottom: var(--spacing-sm);">
                                         <label for="settingsBio" style="display: block; margin-bottom: var(--spacing-xs); color: var(--color-text-primary); font-weight: 600;">Bio</label>
                                         <textarea id="settingsBio" class="textarea" placeholder="Tell us about yourself..." rows="2" style="text-align: center;"></textarea>
@@ -566,7 +573,7 @@
 
                             <!-- About Footer (full width) -->
                             <div style="width: 100%; margin-top: var(--spacing-lg); padding: var(--spacing-md); background: var(--glass-light); border-top: 1px solid var(--glass-regular); text-align: center; box-sizing: border-box;">
-                                <p style="color: var(--color-text-primary); font-weight: 600; font-size: var(--font-size-sm); margin-bottom: var(--spacing-xs);">Cipher <span style="font-weight: normal; color: var(--color-text-muted);">v<span id="settingsVersion">0.0.11</span></span></p>
+                                <p style="color: var(--color-text-primary); font-weight: 600; font-size: var(--font-size-sm); margin-bottom: var(--spacing-xs);">Cipher <span style="font-weight: normal; color: var(--color-text-muted);">v<span id="settingsVersion"></span></span></p>
                                 <p style="color: var(--color-text-muted); font-size: var(--font-size-xs); margin: 0;">
                                     E2E encrypted P2P · X25519 + XChaCha20-Poly1305 · Ed25519
                                 </p>

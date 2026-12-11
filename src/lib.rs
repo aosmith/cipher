@@ -11,7 +11,7 @@ use app::iroh_commands::{
     iroh_enter_foreground, iroh_generate_invite, iroh_get_connection_status, iroh_health_check,
     iroh_initialize, iroh_publish_post, iroh_publish_post_comment, iroh_publish_post_reaction,
     iroh_read_blob, iroh_recover, iroh_send_message, iroh_shutdown, iroh_subscribe_friend,
-    parse_invite_code,
+    parse_invite_code, set_profile_picture,
 };
 
 #[cfg(mobile)]
@@ -79,7 +79,6 @@ fn main() {
             generate_recovery_phrase,
             validate_recovery_phrase,
             update_user_profile,
-            upload_profile_picture,
             // Posts
             get_all_posts,
             create_post,
@@ -186,6 +185,7 @@ fn main() {
             iroh_initialize,
             iroh_subscribe_friend,
             iroh_send_message,
+            set_profile_picture,
             iroh_publish_post,
             iroh_publish_post_comment,
             iroh_publish_post_reaction,

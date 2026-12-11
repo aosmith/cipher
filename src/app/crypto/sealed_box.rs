@@ -204,6 +204,13 @@ pub enum ContentPayload {
     /// author's posted_at, unix milliseconds). Sealed to the friend and answered only for accepted
     /// friendships. The response is ordinary sealed Post envelopes flagged
     /// is_backfill, deduplicated by post id on receipt.
+    /// The sender's profile picture (a small data:image URL; "" = removed),
+    /// author-signed with when they set it. Sent to friends when it changes
+    /// and in every catch-up answer; only a newer picture replaces an older.
+    ProfilePicture {
+        data_url: String,
+        authorship: Authorship,
+    },
     FriendSyncRequest {
         since: i64,
         /// Also hand back content the REQUESTER wrote that they don't have,

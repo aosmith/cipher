@@ -334,3 +334,80 @@ fn a_friends_new_reaction_on_my_post_alerts_me_once() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn profile_pictures_are_signed_newest_wins_and_junk_is_refused() {
+    let alice = Phone::new("alice");
+    let bob = Phone::new("bob");
+    let mallory = Phone::new("mallory");
+    bob.knows(&alice);
+    bob.knows(&mallory);
+    let alice_on_bob = SqliteUuid::from_public_key(alice.me.public_key.as_deref().unwrap());
+    let picture_on_bob = |db: &Database| {
+        db.find_user_by_id(alice_on_bob)
+            .unwrap()
+            .unwrap()
+            .profile_picture
+    };
+
+    // Alice sets a picture on her phone; it is signed there
+    let pic = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==";
+    alice.db.set_own_profile_picture(alice.me.id, pic).unwrap();
+    let (data, auth) = alice.db.own_profile_picture(alice.me.id).unwrap().unwrap();
+    assert_eq!(data, pic);
+
+    // Bob stores it, once
+    assert!(bob.db.apply_profile_picture(&data, &auth).unwrap());
+    assert!(!bob.db.apply_profile_picture(&data, &auth).unwrap());
+    assert_eq!(picture_on_bob(&bob.db).as_deref(), Some(pic));
+
+    // An older (replayed) picture can't replace the newer one
+    let older = alice.sign(
+        auth.posted_at - 1,
+        &Authored::ProfilePicture {
+            data_url: "data:image/png;base64,AAAA",
+        },
+    );
+    assert!(!bob
+        .db
+        .apply_profile_picture("data:image/png;base64,AAAA", &older)
+        .unwrap());
+    assert_eq!(picture_on_bob(&bob.db).as_deref(), Some(pic));
+
+    // Mallory can't set Alice's picture
+    let forged = Authorship {
+        author_public_key: alice.me.public_key.clone().unwrap(),
+        ..mallory.sign(
+            auth.posted_at + 10,
+            &Authored::ProfilePicture {
+                data_url: "data:image/png;base64,BBBB",
+            },
+        )
+    };
+    assert!(is_authorship_rejection(
+        &bob.db
+            .apply_profile_picture("data:image/png;base64,BBBB", &forged)
+            .unwrap_err()
+    ));
+
+    // Only small base64 JPEG/PNG/WebP data URLs are accepted
+    for junk in [
+        "https://example.com/a.png".to_string(),
+        "data:image/svg+xml;base64,PHN2Zz4=".to_string(),
+        "data:image/png;base64,<script>".to_string(),
+        format!("data:image/png;base64,{}", "A".repeat(100 * 1024)),
+    ] {
+        assert!(alice
+            .db
+            .set_own_profile_picture(alice.me.id, &junk)
+            .is_err());
+    }
+
+    // Removing it is a newer signed statement too
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    alice.db.set_own_profile_picture(alice.me.id, "").unwrap();
+    let (removed, removal) = alice.db.own_profile_picture(alice.me.id).unwrap().unwrap();
+    assert_eq!(removed, "");
+    assert!(bob.db.apply_profile_picture(&removed, &removal).unwrap());
+    assert_eq!(picture_on_bob(&bob.db), None);
+}

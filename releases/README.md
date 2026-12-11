@@ -1,6 +1,6 @@
 # Cipher Releases
 
-Pre-compiled binaries for all platforms. Current version: v0.4.3
+Pre-compiled binaries for all platforms. Current version: v0.4.4
 
 ## Directory Structure
 
@@ -28,7 +28,7 @@ releases/
 
 Downloads are hosted on [GitHub Releases](https://github.com/aosmith/cipher/releases).
 
-- **Android**: [Cipher_0.4.3_android.apk](https://github.com/aosmith/cipher/releases/download/v0.4.3/Cipher_0.4.3_android.apk)
+- **Android**: [Cipher_0.4.4_android.apk](https://github.com/aosmith/cipher/releases/download/v0.4.4/Cipher_0.4.4_android.apk)
 - **macOS**: published with each release once the desktop build is uploaded
 - **Windows**: *(Coming soon)*
 - **iOS**: invite only (TestFlight)

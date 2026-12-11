@@ -22,8 +22,8 @@ use app::{
     reject_friend_request, remove_post_reaction, reply_to_message, restore_from_recovery_phrase,
     save_media_to_downloads, scan_qr_code_from_image, search_friends, send_encrypted_message,
     share_post, start_notification_server, unblock_user, unmute_user, update_mute_settings,
-    update_recent_contact, update_user_profile, upload_media_file, upload_profile_picture,
-    use_friend_invite, validate_recovery_phrase, verify_message_signature, Database,
+    update_recent_contact, update_user_profile, upload_media_file, use_friend_invite,
+    validate_recovery_phrase, verify_message_signature, Database,
 };
 use tauri::Emitter;
 use tauri::Manager;
@@ -34,7 +34,7 @@ use app::iroh_commands::{
     iroh_enter_foreground, iroh_generate_invite, iroh_get_connection_status, iroh_health_check,
     iroh_initialize, iroh_publish_post, iroh_publish_post_comment, iroh_publish_post_reaction,
     iroh_read_blob, iroh_recover, iroh_send_message, iroh_shutdown, iroh_subscribe_friend,
-    parse_invite_code,
+    parse_invite_code, set_profile_picture,
 };
 
 // Device management commands
@@ -115,7 +115,6 @@ fn main() {
             generate_recovery_phrase,
             validate_recovery_phrase,
             update_user_profile,
-            upload_profile_picture,
             // Posts
             get_all_posts,
             create_post,
@@ -223,6 +222,7 @@ fn main() {
             iroh_initialize,
             iroh_subscribe_friend,
             iroh_send_message,
+            set_profile_picture,
             iroh_publish_post,
             iroh_publish_post_comment,
             iroh_publish_post_reaction,

@@ -26,6 +26,14 @@ function formatNameWithFingerprint(displayName, publicKey) {
 
 // Helper function to get display name for a user ID
 // Can optionally pass publicKey for more reliable lookup (IDs may not match across devices)
+// The profile picture (data URL) we hold for a user: ours, or a friend's.
+function getProfilePicture(userId) {
+    if (!userId) return null;
+    if (currentUser && userId === currentUser.id) return currentUser.profilePicture || null;
+    const friend = allFriends.find(f => f.id === userId);
+    return (friend && friend.profilePicture) || null;
+}
+
 function getDisplayName(userId, publicKey) {
     if (!userId) return 'Unknown';
     if (currentUser && userId === currentUser.id) return 'You';
@@ -80,10 +88,11 @@ const Utils = {
             .replace(/\//g, '&#47;');
     },
 
-    // Deterministic gradient avatar from a display name: initials on an HSL
-    // gradient whose hue is hashed from the name, so the same user always
-    // gets the same color with no image assets or network round-trips.
-    avatar(name, className) {
+    // Avatar circle: the person's profile picture when they have one,
+    // otherwise their initials on an HSL gradient whose hue is hashed from the
+    // name, so the same user always gets the same color. `picture` is
+    // peer-supplied, so only our own data:image URLs are ever used as a src.
+    avatar(name, className, picture) {
         const label = String(name || '?').trim() || '?';
         const initials = label.split(/\s+/).map(part => part.charAt(0)).slice(0, 2).join('').toUpperCase();
         let hash = 0;
@@ -91,6 +100,9 @@ const Utils = {
             hash = ((hash << 5) - hash + label.charCodeAt(i)) | 0;
         }
         const hue = Math.abs(hash) % 360;
+        if (picture && Utils.isSafeImageSrc(picture)) {
+            return `<span class="${className} has-picture" style="--av-hue: ${hue}"><img src="${Utils.escapeHtml(picture)}" alt=""></span>`;
+        }
         return `<span class="${className}" style="--av-hue: ${hue}">${Utils.escapeHtml(initials)}</span>`;
     },
 
@@ -722,13 +734,6 @@ function showCreatePostPage() {
     });
 }
 
-function showEditProfile() {
-    UI.showTab('profileTab', 'profileContent', 'profileNavLink', () => {
-        ProfileManager.createProfileTab();
-        ProfileManager.loadCurrentProfile();
-    });
-}
-
 async function showAddFriend() {
     UI.showTab('addFriendTab', 'addFriendContent', 'addFriendNavLink', async () => {
         // Clear the input field and error/success messages when showing the tab
@@ -767,6 +772,18 @@ async function showSettings() {
             const bioInput = document.getElementById('settingsBio');
             if (displayNameEl) displayNameEl.textContent = currentUser.displayName || 'Unknown';
             if (bioInput) bioInput.value = currentUser.bio || '';
+            ProfileManager.updatePictureDisplay(currentUser.profilePicture);
+        }
+
+        // The running build's version (from Cargo.toml), never a hardcoded
+        // string that goes stale
+        const versionEl = document.getElementById('settingsVersion');
+        if (versionEl && !versionEl.textContent) {
+            try {
+                versionEl.textContent = await TauriAPI.invoke('get_app_version');
+            } catch (error) {
+                console.warn('[SETTINGS] Could not read app version:', error);
+            }
         }
 
         // Load settings from backend
@@ -1406,128 +1423,79 @@ async function publishToP2POrQueue(id, description, publishFn) {
 }
 
 // Profile Management
+// Profile picture, set from Settings -> Profile. The picture is signed and
+// stored by the backend and sent to friends; avatars everywhere show it.
 const ProfileManager = {
-    createProfileTab() {
-        let profileTab = document.getElementById('profileTab');
-
-        if (!profileTab) {
-            const dashboard = document.getElementById('dashboard');
-            profileTab = document.createElement('div');
-            profileTab.id = 'profileTab';
-            profileTab.className = 'hidden';
-            profileTab.innerHTML = `
-                <div class="modal-content" id="profileContent">
-                    <div class="modal-header">
-                        <h3 class="tab-header">Edit Profile</h3>
-                    </div>
-                    <div class="modal-scrollable">
-                        <div class="create-post-form" style="max-width: 600px; margin: 0 auto;">
-                            <div class="form-group" style="margin: var(--spacing-lg) 0;">
-                                <label for="profilePictureUpload">Profile Picture</label>
-                                <div class="file-upload-wrapper" style="margin-top: var(--spacing-md);">
-                                    <input type="file" id="profilePictureUpload" accept="image/*" class="file-input" onchange="handleProfilePictureUpload(event)">
-                                    <label for="profilePictureUpload" class="file-upload-button">
-                                        📷 Choose Profile Picture
-                                    </label>
-                                </div>
-                                <div id="currentProfilePicture" style="margin-top: var(--spacing-md);"></div>
-                            </div>
-                            <div class="form-group" style="margin: var(--spacing-lg) 0;">
-                                <label for="profileBio">Bio</label>
-                                <textarea id="profileBio" class="textarea" placeholder="Tell people about yourself..." style="min-height: 120px; margin-top: var(--spacing-md);"></textarea>
-                            </div>
-                            <div class="form-group" style="margin: var(--spacing-lg) 0;">
-                                <label>Share Your Profile</label>
-                                <p style="color: rgba(255, 255, 255, 0.7); font-size: var(--font-size-sm); margin-top: var(--spacing-sm);">
-                                    Share this QR code with others to let them add you as a friend
-                                </p>
-                                <div id="profileQrCode" style="margin-top: var(--spacing-md); text-align: center; padding: var(--spacing-lg); background: rgba(255, 255, 255, 0.05); border-radius: var(--border-radius-lg);"></div>
-                                <div style="display: flex; gap: var(--spacing-md); justify-content: center; margin-top: var(--spacing-md);">
-                                </div>
-                            </div>
-                            <div style="display: flex; gap: var(--spacing-lg); justify-content: center; margin-top: var(--spacing-xl);">
-                                <button class="btn btn-primary" onclick="saveProfile()">Save Profile</button>
-                                <button class="btn btn-secondary" onclick="showFeed()">Cancel</button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            `;
-            dashboard.appendChild(profileTab);
+    // Center-crop to a square and shrink to 256px JPEG, so the picture is a
+    // few tens of KB: small enough to store inline and send to friends in one
+    // message. Quality steps down if a busy photo is still too big.
+    async resizePicture(file, size = 256, maxChars = 90 * 1024) {
+        const dataUrl = await Utils.fileToBase64(file);
+        const img = await new Promise((resolve, reject) => {
+            const image = new Image();
+            image.onload = () => resolve(image);
+            image.onerror = () => reject(new Error('That file is not an image this device can read'));
+            image.src = dataUrl;
+        });
+        const side = Math.min(img.naturalWidth, img.naturalHeight);
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff'; // transparent PNGs get a white background in JPEG
+        ctx.fillRect(0, 0, size, size);
+        ctx.drawImage(img,
+            (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side,
+            0, 0, size, size);
+        for (const quality of [0.85, 0.7, 0.55, 0.4]) {
+            const out = canvas.toDataURL('image/jpeg', quality);
+            if (out.length <= maxChars) return out;
         }
-    },
-
-    async loadCurrentProfile() {
-        if (!currentUser) return;
-
-        const bioTextarea = document.getElementById('profileBio');
-        if (bioTextarea && currentUser.bio) {
-            bioTextarea.value = currentUser.bio;
-        }
-
-        // Generate QR code automatically
-        await generateProfileQRCode();
-
-        const currentPictureDiv = document.getElementById('currentProfilePicture');
-        if (currentPictureDiv && currentUser.profilePicture) {
-            currentPictureDiv.innerHTML = `
-                <div style="text-align: center;">
-                    <p style="margin-bottom: var(--spacing-sm);">Current Profile Picture:</p>
-                    <img src="${Utils.escapeHtml(currentUser.profilePicture)}" alt="Profile Picture" style="width: 100px; height: 100px; border-radius: 50%; object-fit: cover; border: 2px solid var(--color-border);">
-                </div>
-            `;
-        }
+        throw new Error('That picture is too detailed to shrink enough - try another');
     },
 
     async uploadPicture(file) {
         if (!file || !currentUser) return;
-
-        const base64Data = await Utils.fileToBase64(file);
-        const base64Only = base64Data.split(',')[1];
-
-        const updatedUser = await TauriAPI.invoke('upload_profile_picture', {
-            userId: currentUser.id,
-            fileData: base64Only,
-            filename: file.name,
-            fileType: file.type
-        });
-
-        currentUser = updatedUser;
-        this.updatePictureDisplay(updatedUser.profilePicture);
-        UI.showSuccess('dashboardError', 'Profile picture updated successfully!');
+        const dataUrl = await this.resizePicture(file);
+        await TauriAPI.invoke('set_profile_picture', { userId: currentUser.id, dataUrl });
+        currentUser.profilePicture = dataUrl;
+        this.afterPictureChange('Profile picture updated - your friends will see it too.');
     },
 
+    async removePicture() {
+        if (!currentUser) return;
+        await TauriAPI.invoke('set_profile_picture', { userId: currentUser.id, dataUrl: '' });
+        currentUser.profilePicture = null;
+        this.afterPictureChange('Profile picture removed.');
+    },
+
+    afterPictureChange(message) {
+        this.updatePictureDisplay(currentUser.profilePicture);
+        const composerAvatar = document.getElementById('composerAvatar');
+        if (composerAvatar) {
+            composerAvatar.outerHTML = Utils.avatar(currentUser.displayName, 'composer-avatar', currentUser.profilePicture)
+                .replace('<span ', '<span id="composerAvatar" ');
+        }
+        UI.showToast(message, 'info', 3000);
+    },
+
+    // Preview of the current avatar (picture or initials), plus Remove when
+    // there is a picture. Static markup; the picture goes through
+    // Utils.avatar, which only accepts our own data:image URLs.
     updatePictureDisplay(profilePicture) {
         const currentPictureDiv = document.getElementById('currentProfilePicture');
-        if (currentPictureDiv && profilePicture) {
-            currentPictureDiv.innerHTML = `
-                <div style="text-align: center;">
-                    <p style="margin-bottom: var(--spacing-sm);">Current Profile Picture:</p>
-                    <img src="${Utils.escapeHtml(profilePicture)}" alt="Profile Picture" style="width: 100px; height: 100px; border-radius: 50%; object-fit: cover; border: 2px solid var(--color-border);">
-                </div>
-            `;
+        if (!currentPictureDiv || !currentUser) return;
+        currentPictureDiv.innerHTML = `
+            ${Utils.avatar(currentUser.displayName, 'profile-avatar-large', profilePicture)}
+            ${profilePicture ? '<button type="button" class="btn btn-secondary profile-picture-remove">Remove picture</button>' : ''}
+        `;
+        const remove = currentPictureDiv.querySelector('.profile-picture-remove');
+        if (remove) {
+            remove.addEventListener('click', () => this.removePicture().catch(error => {
+                UI.showError('dashboardError', 'Failed to remove profile picture: ' + error);
+            }));
         }
     },
-
-    async save() {
-        if (!currentUser) {
-            UI.showError('dashboardError', 'Please log in to update your profile');
-            return;
-        }
-
-        const bioTextarea = document.getElementById('profileBio');
-        const bio = bioTextarea ? bioTextarea.value.trim() : '';
-
-        const updatedUser = await TauriAPI.invoke('update_user_profile', {
-            userId: currentUser.id,
-            bio: bio || null,
-            profilePicture: null
-        });
-
-        currentUser = updatedUser;
-        UI.showSuccess('dashboardError', 'Profile updated successfully!');
-        showFeed();
-    }
 };
 
 // Post Interactions - Reactions, Comments, Sharing, Edit
@@ -2480,10 +2448,10 @@ async function loadPosts() {
         const postsContainer = document.getElementById('posts');
         const postsStatusMessage = document.getElementById('postsStatusMessage');
 
-        // Paint the composer avatar with the current user's initials.
+        // Paint the composer avatar with the current user's picture/initials.
         const composerAvatar = document.getElementById('composerAvatar');
         if (composerAvatar) {
-            composerAvatar.outerHTML = Utils.avatar(currentUser.displayName, 'composer-avatar').replace('<span ', '<span id="composerAvatar" ');
+            composerAvatar.outerHTML = Utils.avatar(currentUser.displayName, 'composer-avatar', currentUser.profilePicture).replace('<span ', '<span id="composerAvatar" ');
         }
 
         if (posts.length === 0) {
@@ -2517,7 +2485,7 @@ async function loadPosts() {
                 <div class="post glass-card hover-lift-md" data-post-id="${safePostId}">
                     <div class="post-header">
                         <div class="post-byline">
-                            ${Utils.avatar(post.displayName || '?', 'post-avatar')}
+                            ${Utils.avatar(post.displayName || '?', 'post-avatar', getProfilePicture(post.userId))}
                             <div class="post-id">
                                 <span class="post-author">${Utils.escapeHtml(post.displayName || 'Unknown User')}</span>
                                 ${Utils.timeLabel(post.postedAt, 'class="post-time"')}
@@ -2870,7 +2838,7 @@ async function loadFriends() {
                 const displayName = formatNameWithFingerprint(friend.displayName, friend.publicKey);
                 return `
                 <div class="friend-card">
-                    ${Utils.avatar(friend.displayName, 'friend-avatar')}
+                    ${Utils.avatar(friend.displayName, 'friend-avatar', friend.profilePicture)}
                     <div class="friend-info">
                         <div class="friend-name">${Utils.escapeHtml(displayName)}</div>
                         <div class="friend-meta">${friend.createdAt ? 'Added ' + Utils.timeLabel(friend.createdAt) : 'Unknown'}</div>
@@ -4224,15 +4192,9 @@ async function handleProfilePictureUpload(event) {
     } catch (error) {
         console.error('Error uploading profile picture:', error);
         UI.showError('dashboardError', 'Failed to upload profile picture: ' + error);
-    }
-}
-
-async function saveProfile() {
-    try {
-        await ProfileManager.save();
-    } catch (error) {
-        console.error('Error updating profile:', error);
-        UI.showError('dashboardError', 'Failed to update profile: ' + error);
+    } finally {
+        // Let the same file be picked again
+        event.target.value = '';
     }
 }
 
@@ -5462,7 +5424,7 @@ async function loadCommunityFeed(communityId) {
             <div class="post" style="max-width: 600px; margin: 0 auto var(--spacing-md) auto;">
                 <div class="post-header">
                     <div class="post-byline">
-                        ${Utils.avatar(post.displayName || '?', 'post-avatar')}
+                        ${Utils.avatar(post.displayName || '?', 'post-avatar', getProfilePicture(post.userId))}
                         <div class="post-id">
                             <span class="post-author">${Utils.escapeHtml(post.displayName || 'Unknown')}</span>
                             ${Utils.timeLabel(post.postedAt, 'class="post-time"')}
@@ -5769,6 +5731,20 @@ if (typeof window.__TAURI__ !== 'undefined') {
         PostInteractions.refreshReactions(postId);
     });
 
+    // A friend's new profile picture arrived: refresh the friends we hold
+    // (where avatars look pictures up) and redraw the feed and friend list.
+    window.__TAURI__.event.listen('profile-picture-updated', async () => {
+        if (!currentUser) return;
+        try {
+            allFriends = await TauriAPI.invoke('get_friends', { userId: currentUser.id });
+        } catch (error) {
+            console.warn('[PROFILE] Failed to reload friends:', error);
+            return;
+        }
+        loadPosts();
+        loadFriends();
+    });
+
     // The backend created an alert (e.g. a friend reacted to one of our
     // posts): bump the bell's badge and show it briefly. The alert stays in
     // the notification list until read.
@@ -5794,7 +5770,7 @@ Object.assign(window, {
     showFriends, showAddFriend, showCreatePostPage, showCreatePost, createPost, cancelCreatePost,
     createPostFromPage, sendMessage, addFriendFromTab,
     generateMyQRCode, generateProfileQRCode, scanQRCode, handleQRCodeFile, selectFriend, removeRecipient, toggleFriendSelection, copyInviteLink,
-    viewMediaAttachment, showEditProfile, handleProfilePictureUpload, saveProfile,
+    viewMediaAttachment, handleProfilePictureUpload,
     createFriendInvite, useFriendInvite, exportFriendsList, importFriendsList,
     editMessage, cancelEditMessage, saveEditMessage, deleteMessage,
     // Hamburger menu functions

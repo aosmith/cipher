@@ -1339,3 +1339,25 @@ pub async fn iroh_enter_foreground() -> Result<String, String> {
 
     Ok("Foreground mode entered".to_string())
 }
+
+/// Set (data URL) or remove ("") the local user's profile picture. It is
+/// signed and stored locally first, then sent to all friends if the network
+/// is up; friends who miss it get it in their next catch-up.
+#[tauri::command]
+pub async fn set_profile_picture(
+    user_id: SqliteUuid,
+    data_url: String,
+    db: State<'_, Database>,
+) -> Result<(), String> {
+    db.set_own_profile_picture(user_id, &data_url)
+        .map_err(|e| format!("Failed to save profile picture: {}", e))?;
+
+    let network = IROH_NETWORK.lock().unwrap().as_ref().cloned();
+    if let Some(network) = network {
+        let friends = network.get_friend_encryption_public_keys();
+        if !friends.is_empty() {
+            network.send_own_profile_picture(&friends).await;
+        }
+    }
+    Ok(())
+}

@@ -3303,6 +3303,41 @@ impl IrohNetwork {
                     prekey_created_at,
                 );
             }
+            super::crypto::ContentPayload::ProfilePicture {
+                data_url,
+                authorship,
+            } => {
+                if !self
+                    .is_authorized_content_sender(&sender_public_key, "profile picture")
+                    .await
+                {
+                    return Ok(());
+                }
+                // Only the owner sends their own picture
+                if authorship.author_public_key != sender_public_key {
+                    println!("[IROH] Dropping profile picture relayed by a third party");
+                    return Ok(());
+                }
+                match self.db.apply_profile_picture(&data_url, &authorship) {
+                    Ok(true) => {
+                        println!("[IROH] Updated profile picture of {}", sender_public_key);
+                        let _ = self.app_handle.emit(
+                            "profile-picture-updated",
+                            serde_json::json!({
+                                "userId": super::types::SqliteUuid::from_public_key(&sender_public_key).to_string(),
+                            }),
+                        );
+                    }
+                    Ok(false) => {} // same or older than what we hold
+                    Err(e) if super::database::is_authorship_rejection(&e) => {
+                        println!(
+                            "[IROH] Dropping profile picture from {}: {}",
+                            sender_public_key, e
+                        );
+                    }
+                    Err(e) => return Err(format!("failed to store profile picture: {}", e)),
+                }
+            }
             super::crypto::ContentPayload::FriendSyncRequest {
                 since, mine_since, ..
             } => {
@@ -4840,6 +4875,23 @@ impl IrohNetwork {
                 .await;
             self.hand_back_conversation(requester_id, mine_since, &recipients)
                 .await;
+        }
+        // Our picture too: new friends and friends coming back online get it
+        // this way (it is small, and only a newer one replaces theirs)
+        self.send_own_profile_picture(&recipients).await;
+    }
+
+    /// Send our signed profile picture (if we ever set one) to `recipients`.
+    pub async fn send_own_profile_picture(&self, recipients: &[String]) {
+        let Ok(Some((data_url, authorship))) = self.db.own_profile_picture(self.user_id) else {
+            return;
+        };
+        let payload = super::crypto::ContentPayload::ProfilePicture {
+            data_url,
+            authorship,
+        };
+        if let Err(e) = self.publish_sealed(&payload, recipients).await {
+            println!("[PROFILE] Failed to send profile picture: {}", e);
         }
     }
 
