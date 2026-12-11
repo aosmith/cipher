@@ -2123,7 +2123,7 @@ select.textarea {
     align-items: center;
     gap: 10px;
     padding: 9px 14px;
-    margin: var(--spacing-lg) 0 var(--spacing-md);
+    margin-bottom: var(--spacing-md);
     background: var(--glass-regular);
     border: 1px solid var(--glass-regular-border);
     border-radius: 999px;

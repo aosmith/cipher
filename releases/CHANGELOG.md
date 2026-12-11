@@ -1,5 +1,16 @@
 # Cipher Release Changelog
 
+## v0.4.2 - 2026-12-11
+
+### UI
+
+- New app icon: a pixel-art padlock, on every platform (macOS, Windows, Linux, iOS and
+  Android). Phone icons sit on a white background, and Android 8+ now gets a proper adaptive
+  icon so launchers can mask it to their own shape.
+- No page sits flush against the navigation bar any more. The breathing room added to the
+  feed composer in v0.4.1 now comes from the shared page container, so Create Post,
+  Messages, Friends, Add Friend, Groups, Group detail and Settings all get the same spacing.
+
 ## v0.4.1 - 2026-12-11
 
 ### UI

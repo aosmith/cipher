@@ -83,7 +83,8 @@
     display: flex;
     flex-direction: column;
     width: 100%;
-    padding-top: calc(60px + env(safe-area-inset-top, 0px));
+    /* Nav height plus breathing room so no page's first element touches the nav */
+    padding-top: calc(60px + var(--spacing-lg) + env(safe-area-inset-top, 0px));
     padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px));
     -webkit-overflow-scrolling: touch;
 }
