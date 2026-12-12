@@ -665,6 +665,53 @@ pub async fn iroh_shutdown() -> Result<String, String> {
     Ok("Iroh shut down".to_string())
 }
 
+/// Wipe every locally stored artifact (sign out). The next launch behaves like
+/// a fresh install: the user gets back in by restoring from their recovery
+/// phrase, and cannot inherit a previous session's identity or keys.
+///
+/// Callers should invoke iroh_shutdown (or P2P.shutdown on the frontend) first;
+/// this command tears down a still-live network as a safety net so the blob
+/// store is closed before its directory is deleted.
+#[tauri::command]
+pub async fn clear_local_data(
+    app_handle: tauri::AppHandle,
+    db: tauri::State<'_, Database>,
+) -> Result<String, String> {
+    println!("[WIPE] Clearing all local data (sign out)");
+
+    signal_app_shutdown();
+    let network_opt = IROH_NETWORK.lock().unwrap().take();
+    if let Some(network) = network_opt {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), network.shutdown()).await {
+            Ok(Ok(())) => println!("[WIPE] Network shut down before wipe"),
+            Ok(Err(e)) => println!("[WIPE] Network shutdown error, wiping anyway: {}", e),
+            Err(_) => println!("[WIPE] Network shutdown timed out, wiping anyway"),
+        }
+    }
+    reset_app_shutdown();
+
+    db.clear_all_data()
+        .map_err(|e| format!("Failed to clear database: {}", e))?;
+
+    // The device keypair and the blob store live on disk next to the database.
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to get app data dir: {}", e))?;
+    for sub in ["p2p", "blobs"] {
+        let path = data_dir.join(sub);
+        if let Err(e) = std::fs::remove_dir_all(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                println!("[WIPE] Failed to remove {}: {}", path.display(), e);
+            }
+        } else {
+            println!("[WIPE] Removed {}", path.display());
+        }
+    }
+
+    Ok("Local data cleared".to_string())
+}
+
 /// Re-announce presence to the network
 #[tauri::command]
 pub async fn iroh_announce_presence() -> Result<String, String> {

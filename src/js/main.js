@@ -885,7 +885,7 @@ async function saveProfileSettings() {
         // Update the global currentUser with new values
         currentUser.bio = bio || '';
         // Update the session storage
-        UserSession.save(currentUser);
+        Session.save(currentUser);
 
         // Show success state on button
         if (saveBtn) {
@@ -1168,14 +1168,26 @@ async function handleLogout() {
         console.error('Failed to stop P2P server:', error);
     }
 
+    // Sign out wipes ALL local data: database, device keypair, blob store.
+    // There is no login - getting back in always means restoring from the
+    // recovery phrase - so keeping anything around only risks the next
+    // session inheriting this one's identity (posts signed with the old key,
+    // invites showing the old name).
+    try {
+        await TauriAPI.invoke('clear_local_data');
+        console.log('Local data wiped');
+    } catch (error) {
+        console.error('Failed to wipe local data:', error);
+    }
+
     // Reset all global state
     currentUser = null;
     allFriends = [];
     selectedRecipients = [];
     pendingAuthUser = null;
 
-    // Clear session storage
-    Session.clear();
+    // Clear all web storage (session, update-check state, anything cached)
+    localStorage.clear();
 
     // Reset login form UI to fresh state
     const createBtn = document.getElementById('createAccountBtn');
@@ -3431,7 +3443,7 @@ function showCreatePost() {
             <div class="form-group" style="margin: var(--spacing-md) 0;">
                 <label for="postAttachments">Attachments (optional)</label>
                 <input type="file" id="postAttachments" multiple accept="image/*,video/*,audio/*,.pdf,.txt,.doc,.docx" style="margin-top: var(--spacing-xs);">
-                <small style="color: rgba(255, 255, 255, 0.7); display: block; margin-top: var(--spacing-xs);">Select images, videos, documents, or other files to attach</small>
+                <small style="color: var(--color-text-secondary); display: block; margin-top: var(--spacing-xs);">Select images, videos, documents, or other files to attach</small>
             </div>
             <div style="display: flex; gap: var(--spacing-md); justify-content: center;">
                 <button class="btn btn-primary" onclick="createPost()">Share Post</button>

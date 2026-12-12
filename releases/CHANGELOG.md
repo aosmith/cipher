@@ -1,5 +1,29 @@
 # Cipher Release Changelog
 
+## v0.4.6 - 2026-12-12
+
+### Signing out wipes the device clean
+
+- Sign-out now purges every local byte - all database rows, the device
+  keypair, the blob store and the web session - instead of only clearing
+  the login cookie. Getting back in always means restoring from your
+  recovery phrase, so nothing from the old session is worth keeping.
+- This fixes the misattribution that bit the last beta round: the old
+  user's row, private key included, survived logout, so the next account
+  on the device kept posting signed with the previous identity and
+  friends saw the old display name on your invite code until a restart
+  healed it. With the table emptied there is no residue to inherit.
+- The wipe lands as one command: it shuts the P2P network down first so
+  the blob store is closed, empties all 26 tables, VACUUMs and truncates
+  the WAL, then deletes the keypair and blob directories. The default
+  app settings (device id, storage limits) are re-seeded afterwards -
+  without that, creating the next account died on a missing device_id.
+- Saving your bio no longer throws on an undefined session object.
+- Verified on two phones: Alex invites Cody, the handshake names both
+  sides correctly, a post crosses the mesh in seconds and resolves to
+  its real author; after a sign-out the pulled database holds exactly
+  one user and that user's own signatures.
+
 ## v0.4.5 - 2026-12-12
 
 ### Friend requests survive a disconnected peer

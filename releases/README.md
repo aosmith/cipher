@@ -1,6 +1,6 @@
 # Cipher Releases
 
-Pre-compiled binaries for all platforms. Current version: v0.4.5
+Pre-compiled binaries for all platforms. Current version: v0.4.6
 
 ## Directory Structure
 

@@ -8,6 +8,23 @@ fn generate_device_id() -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// Seed the global app_settings rows the app assumes exist (storage limits and
+/// the device ID). Runs on schema creation and after a sign-out wipe, which
+/// empties every table including this one.
+pub fn ensure_default_settings(conn: &Connection) -> SqliteResult<()> {
+    // Default storage: 10 GB (10737418240 bytes)
+    // Device ID: unique identifier for this device instance
+    let device_id = generate_device_id();
+    conn.execute(
+        "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES
+            ('storage_limit_bytes', '10737418240', datetime('now')),
+            ('storage_used_bytes', '0', datetime('now')),
+            ('device_id', ?1, datetime('now'))",
+        [&device_id],
+    )?;
+    Ok(())
+}
+
 pub fn create_tables(conn: &Connection) -> SqliteResult<()> {
     // Create users table
     conn.execute(
@@ -436,16 +453,7 @@ pub fn create_tables(conn: &Connection) -> SqliteResult<()> {
     )?;
 
     // Insert default settings if they don't exist
-    // Default storage: 10 GB (10737418240 bytes)
-    // Device ID: unique identifier for this device instance
-    let device_id = generate_device_id();
-    conn.execute(
-        "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES
-            ('storage_limit_bytes', '10737418240', datetime('now')),
-            ('storage_used_bytes', '0', datetime('now')),
-            ('device_id', ?1, datetime('now'))",
-        [&device_id],
-    )?;
+    ensure_default_settings(conn)?;
 
     // Indexes for the hot query paths. Created here so fresh databases get them,
     // and IF NOT EXISTS so existing databases pick them up on the next launch.

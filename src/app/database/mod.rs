@@ -42,6 +42,44 @@ impl Database {
         })
     }
 
+    /// Delete every row from every table (sign-out wipe). The connection stays
+    /// open so the app can create a fresh identity without a restart.
+    ///
+    /// Foreign keys are switched off for the delete pass: every table is
+    /// emptied anyway, and clearing in arbitrary order would trip constraints.
+    /// VACUUM then rewrites the file (resetting AUTOINCREMENT) and the WAL is
+    /// truncated so nothing from the old session survives on disk.
+    pub fn clear_all_data(&self) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+
+        let mut tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master \
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        let cleared = tables.len();
+
+        conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
+        while let Some(table) = tables.pop() {
+            // Table names come from sqlite_master, but quote-escape anyway.
+            let quoted = table.replace('"', "\"\"");
+            conn.execute(&format!("DELETE FROM \"{}\"", quoted), [])?;
+        }
+        // app_settings is wiped like every other table, but the app assumes
+        // its rows (storage limits, device_id) always exist - re-seed them.
+        schema::ensure_default_settings(&conn)?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; \
+             VACUUM; \
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
+
+        println!("[DB] All local data cleared ({} tables emptied)", cleared);
+        Ok(())
+    }
+
     /// Checkpoint the WAL file to ensure all data is written to the main database
     /// Call this before app goes to background or quits to prevent data loss
     pub fn checkpoint(&self) -> SqliteResult<()> {

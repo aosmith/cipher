@@ -704,3 +704,57 @@ fn test_sync_peer_user() {
         .expect("Should sync peer");
     assert_eq!(peer.id, peer2.id);
 }
+
+// ===== Sign-out wipe =====
+
+#[test]
+fn test_clear_all_data_empties_every_table() {
+    let (db, _dir) = create_test_db();
+
+    let (user, _) = create_test_user(&db, "wipe_alice");
+    let post = db
+        .create_post(user.id, "content to be wiped", false)
+        .expect("Should create post");
+    db.add_post_comment(post.id, user.id, "a comment", None)
+        .expect("Should comment");
+    db.add_post_reaction(post.id, user.id, "👍")
+        .expect("Should react");
+
+    db.clear_all_data().expect("Should clear all data");
+
+    let conn = db.conn.lock().unwrap();
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {}", table), [], |r| r.get(0))
+            .unwrap()
+    };
+    for table in [
+        "users",
+        "posts",
+        "post_comments",
+        "post_reactions",
+        "devices",
+        "seen_envelopes",
+        "signed_prekeys",
+    ] {
+        assert_eq!(
+            count(table),
+            0,
+            "table {} should be empty after wipe",
+            table
+        );
+    }
+    assert_eq!(
+        count("app_settings"),
+        3,
+        "app_settings defaults must survive the wipe"
+    );
+    drop(conn);
+
+    // create_new_user reads device_id from app_settings - it must still work.
+    let device_id = db.get_device_id().expect("device_id must exist after wipe");
+    assert_eq!(device_id.len(), 32);
+
+    // The database stays usable: a fresh identity can be created right after.
+    let (fresh, _) = create_test_user(&db, "wipe_bob_after");
+    assert!(fresh.private_key.is_some());
+}
