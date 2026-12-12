@@ -90,6 +90,12 @@ mdns = ["dep:iroh-mdns-address-lookup"]
 cocoa = "0.24"
 objc = "0.2"
 
+[profile.dev]
+# Debug APKs ship the whole libapp.so with the APK; full DWARF makes it 5x
+# the size and git pushes choke on it. Line tables keep useful panic
+# backtraces (function + file:line) while dropping the heavy symbol detail.
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = "z"          # Optimize for size
 lto = "thin"             # Use thin LTO for less memory usage
