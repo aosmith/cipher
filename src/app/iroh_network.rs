@@ -1092,13 +1092,19 @@ impl IrohNetwork {
                                 );
                                 // Record REAL broadcast success for health_check()
                                 *self.last_broadcast_success.lock().await = Some(std::time::Instant::now());
+                                Ok(())
                             } else {
                                 println!(
                                     "[IROH-STREAM] ⚠️ Broadcast to topic '{}' had 0 neighbors - not counted as success",
                                     topic
                                 );
+                                // Report the no-op as a FAILURE to the publisher: Ok
+                                // here told senders their content was sent when it
+                                // reached nobody, so it was never queued in the
+                                // outbox - sealed FriendRequests could be lost with
+                                // no retry path at all.
+                                Err("broadcast reached 0 neighbors - nothing was delivered".to_string())
                             }
-                            Ok(())
                         }
                         Err(e) => {
                             println!("[IROH-STREAM] ✗ Failed to broadcast message to topic '{}': {}", topic, e);
@@ -1701,6 +1707,12 @@ impl IrohNetwork {
                 // This ensures FriendAccepted is delivered even if mesh was unstable initially
                 network.resend_friend_accepted_if_needed().await;
 
+                // Retry OUTGOING pending FriendRequests too - the sealed
+                // request is fire-and-forget gossip, so a broadcast that
+                // reached no neighbors while the peer was unreachable would
+                // otherwise be lost until the user rescanned
+                network.resend_friend_requests_if_needed().await;
+
                 // Announce immediately on the first pass (like the old
                 // interval), then wait before the next one
                 let delay = if cycle < WARMUP_CYCLES {
@@ -2061,6 +2073,11 @@ impl IrohNetwork {
                     // CRITICAL FIX: Check if this peer initiated a friendship we've accepted
                     // If so, resend FriendAccepted to ensure they know we accepted
                     self.resend_friend_accepted_if_needed().await;
+
+                    // And if WE have an outgoing request waiting on this peer,
+                    // push the sealed FriendRequest through the fresh link now
+                    // instead of waiting for the next presence cycle
+                    self.resend_friend_requests_if_needed().await;
                 } else {
                     println!(
                         "[IROH-DISCOVERY] Peer {} already tracked - refreshed gossip connection",
@@ -3482,38 +3499,18 @@ impl IrohNetwork {
             "[FRIEND-RESEND] Checking for accepted friendships that need FriendAccepted resend..."
         );
 
-        // Query for connections where status='accepted' and initiated_by != our user_id
-        // These are connections where someone else sent us a friend request and we accepted
-        // Join with users table to get the friend's public_key
-        // NOTE: Using lock() instead of try_lock() for reliable resend behavior
-        let accepted_connections: Vec<(String, String)> = {
-            let conn = self.db.conn.lock().unwrap();
-            let stmt_result = conn.prepare(
-                "SELECT p.friend_user_id, u.public_key FROM p2p_connections p
-                 JOIN users u ON p.friend_user_id = u.id
-                 WHERE p.user_id = ?1 AND p.status = 'accepted' AND p.initiated_by != ?1",
-            );
-
-            match stmt_result {
-                Ok(mut stmt) => {
-                    let rows = stmt.query_map(rusqlite::params![self.user_id.to_string()], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    });
-
-                    match rows {
-                        Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
-                        Err(e) => {
-                            println!("[FRIEND-RESEND] Query failed: {}", e);
-                            Vec::new()
-                        }
-                    }
-                }
+        // Connections where someone else sent us a request and we accepted,
+        // joined with their public key. The query lives in the DB layer so it
+        // binds our id as a SqliteUuid (BLOB) - a TEXT binding silently
+        // matches nothing and this loop never runs.
+        let accepted_connections: Vec<(super::types::SqliteUuid, String)> =
+            match self.db.get_accepted_incoming_connections(self.user_id) {
+                Ok(rows) => rows,
                 Err(e) => {
-                    println!("[FRIEND-RESEND] Failed to prepare query: {}", e);
+                    println!("[FRIEND-RESEND] Query failed: {}", e);
                     Vec::new()
                 }
-            }
-        };
+            };
 
         if accepted_connections.is_empty() {
             println!("[FRIEND-RESEND] No accepted connections need FriendAccepted resend");
@@ -3533,10 +3530,7 @@ impl IrohNetwork {
 
             // Seal to the friend's encryption key - without it we can't (and
             // shouldn't) tell them anything
-            let friend_enc_key = match super::types::SqliteUuid::parse_str(&friend_user_id) {
-                Ok(id) => self.get_encryption_key_for_user(id).await,
-                Err(_) => None,
-            };
+            let friend_enc_key = self.get_encryption_key_for_user(friend_user_id).await;
             let Some(friend_enc_key) = friend_enc_key else {
                 println!(
                     "[FRIEND-RESEND] No encryption key for {} - skipping",
@@ -3552,6 +3546,69 @@ impl IrohNetwork {
                 );
             } else {
                 println!("[FRIEND-RESEND] [OK] Resent FriendAccepted to {} (ensuring they know we accepted)", friend_public_key);
+            }
+        }
+    }
+
+    /// Resend sealed FriendRequests for any OUTGOING pending connections.
+    ///
+    /// The mirror of `resend_friend_accepted_if_needed`: a FriendRequest is
+    /// fire-and-forget gossip, and the presence-triggered resend cannot fire
+    /// during the pending phase (presence is only sealed to ACCEPTED friends,
+    /// so neither side of a pending pair sees the other's presence). Without
+    /// this, a request broadcast while the peer was briefly unreachable is
+    /// lost until the user rescans. The receiver dedups repeats
+    /// (apply_incoming_friend_request returns Unchanged), so cycling this on
+    /// every presence beat is safe.
+    pub async fn resend_friend_requests_if_needed(&self) {
+        // With no gossip neighbors the sealed request would go nowhere, and
+        // per-cycle duplicates would flood the bounded outbox. The original
+        // send is already queued on failure and drains when discovery
+        // reconnects the peer, so stay quiet here.
+        {
+            let peers = self.connected_peers.lock().await;
+            if peers.is_empty() {
+                return;
+            }
+        }
+
+        // Connections we initiated that are still pending, joined with the
+        // peer's public key for logging (same bookkeeping as the accepted
+        // resend above). Typed binding in the DB layer - see the note there.
+        let pending_connections: Vec<(super::types::SqliteUuid, String)> =
+            match self.db.get_pending_outgoing_connections(self.user_id) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    println!("[FRIEND-RESEND] Pending-request query failed: {}", e);
+                    Vec::new()
+                }
+            };
+
+        if pending_connections.is_empty() {
+            return;
+        }
+
+        for (friend_user_id, friend_public_key) in pending_connections {
+            // Seal to the identity key captured from their invite when the
+            // request was created - the same key the original used
+            let friend_enc_key = self.get_encryption_key_for_user(friend_user_id).await;
+            let Some(friend_enc_key) = friend_enc_key else {
+                println!(
+                    "[FRIEND-RESEND] No encryption key for pending peer {} - skipping",
+                    friend_public_key
+                );
+                continue;
+            };
+
+            match self.send_friend_request_sealed(&friend_enc_key).await {
+                Ok(_) => println!(
+                    "[FRIEND-RESEND] [OK] Re-sent pending FriendRequest to {} ({})",
+                    friend_user_id, friend_public_key
+                ),
+                Err(e) => println!(
+                    "[FRIEND-RESEND] Warning: Failed to re-send pending FriendRequest to {}: {}",
+                    friend_public_key, e
+                ),
             }
         }
     }

@@ -788,8 +788,58 @@ impl Database {
         Ok(())
     }
 
-    /// Get all friend peer addresses (NodeId + relay URL) for a user
-    /// Used to pre-populate endpoint with known peer addresses on app startup
+    /// Connections where the local user ACCEPTED a request that the PEER
+    /// initiated (incoming, accepted). Paired with the friend's public key.
+    ///
+    /// The id columns in p2p_connections are BLOBs, so the caller's user id
+    /// must be bound as SqliteUuid (which binds raw bytes) - binding
+    /// .to_string() compares TEXT to BLOB and silently matches zero rows.
+    pub fn get_accepted_incoming_connections(
+        &self,
+        user_id: SqliteUuid,
+    ) -> SqliteResult<Vec<(SqliteUuid, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT p.friend_user_id, u.public_key FROM p2p_connections p
+             JOIN users u ON p.friend_user_id = u.id
+             WHERE p.user_id = ?1 AND p.status = 'accepted' AND p.initiated_by != ?1",
+        )?;
+        let rows = stmt.query_map([user_id], |row| {
+            Ok((row.get::<_, SqliteUuid>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect()
+    }
+
+    /// Connections where the local user SENT a request that is still PENDING
+    /// (outgoing, pending). Paired with the friend's public key. Drives the
+    /// periodic re-send of sealed FriendRequests - see
+    /// IrohNetwork::resend_friend_requests_if_needed. Same BLOB-binding rule
+    /// as get_accepted_incoming_connections.
+    pub fn get_pending_outgoing_connections(
+        &self,
+        user_id: SqliteUuid,
+    ) -> SqliteResult<Vec<(SqliteUuid, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT p.friend_user_id, u.public_key FROM p2p_connections p
+             JOIN users u ON p.friend_user_id = u.id
+             WHERE p.user_id = ?1 AND p.status = 'pending' AND p.initiated_by = ?1",
+        )?;
+        let rows = stmt.query_map([user_id], |row| {
+            Ok((row.get::<_, SqliteUuid>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect()
+    }
+
+    /// Get all known peer addresses (NodeId + relay URL) for a user, across
+    /// BOTH accepted and pending friendships. Used to pre-populate the
+    /// endpoint on startup and to drive the discovery loop's reconnection.
+    ///
+    /// Pending rows must be included: a friend request is sealed gossip with no
+    /// store-and-forward, so if the scanned peer was unreachable at scan time
+    /// the request (queued in the outbox) can only be re-sent once discovery
+    /// re-dials their node and reconnects the mesh - and it never re-dials
+    /// peers this query omits.
     #[allow(dead_code)]
     pub fn get_all_friend_peer_addresses(
         &self,
@@ -798,7 +848,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT iroh_node_id, friend_relay_url FROM p2p_connections
-             WHERE ((user_id = ?1 OR friend_user_id = ?1) AND status = 'accepted'
+             WHERE ((user_id = ?1 OR friend_user_id = ?1) AND status IN ('accepted', 'pending')
                     AND iroh_node_id IS NOT NULL AND friend_relay_url IS NOT NULL)",
         )?;
 

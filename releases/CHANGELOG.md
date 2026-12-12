@@ -1,5 +1,21 @@
 # Cipher Release Changelog
 
+## v0.4.5 - 2026-12-12
+
+### Friend requests survive a disconnected peer
+
+- Paste a friend's invite link while their node is still unreachable and
+  the request no longer disappears: it is re-sent every presence cycle
+  until the other phone receives it, then stops once the answer comes
+  back.
+- The same repair covers acceptances. If your FriendAccepted reply is
+  lost, the sender still learns on the next cycle that you accepted.
+- Both re-send loops had been querying the connections table with the
+  user id as text while the ids are stored as bytes, so they matched no
+  rows at all and logged "nothing to resend" forever. The queries now
+  bind the id the way every other connection query does, and a new
+  two-phone test covers request, receive, accept and promote.
+
 ## v0.4.4 - 2026-12-12
 
 ### Profile pictures

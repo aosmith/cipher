@@ -1,6 +1,7 @@
 // Friend management tests for Cipher
 // Tests adding friends, friend invites, QR codes, and friend discovery
 
+use app::database::{FriendHandshakeOutcome, FriendHandshakePeer};
 use app::Database;
 use tempfile::TempDir;
 
@@ -361,4 +362,161 @@ fn test_cannot_add_self_as_friend() {
             "User should not appear in their own friends list"
         );
     }
+}
+
+#[test]
+fn test_discovery_lookup_includes_pending_friend_requests() {
+    // The discovery loop and startup bootstrap dial whatever
+    // get_all_friend_peer_addresses returns. Outgoing PENDING requests must be
+    // in there: a sealed FriendRequest is fire-and-forget gossip, so if the
+    // scanned peer was unreachable at scan time, re-dialing their stored node
+    // is the only path that gets the request (from the outbox) to them again.
+    let temp_dir = TempDir::new().unwrap();
+    let db = Database::new(&temp_dir.path().join("test.db").to_string_lossy()).unwrap();
+
+    let (alice, _) = db
+        .create_user_first_launch("alice".to_string(), Database::generate_device_id())
+        .unwrap();
+    let (bob, _) = db
+        .create_user_first_launch("bob".to_string(), Database::generate_device_id())
+        .unwrap();
+
+    // Alice scans Bob's QR: pending outgoing request + stored node address
+    let conn = db.add_friend(alice.id, bob.id).unwrap();
+    assert_eq!(conn.status, "pending");
+    let node_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789012345678901234567890abcd";
+    db.save_friend_peer_address(alice.id, bob.id, node_id, "")
+        .unwrap();
+
+    let addrs = db.get_all_friend_peer_addresses(alice.id).unwrap();
+    assert!(
+        addrs.iter().any(|(n, _)| n == node_id),
+        "Pending friend's node must be dialable by discovery (got {:?})",
+        addrs
+    );
+
+    // Accepting keeps it dialable
+    db.accept_friend_request(alice.id, bob.id).unwrap();
+    let addrs = db.get_all_friend_peer_addresses(alice.id).unwrap();
+    assert!(
+        addrs.iter().any(|(n, _)| n == node_id),
+        "Accepted friend's node must stay dialable"
+    );
+
+    // A cancelled request removes the row, and with it the dial target
+    let (carol, _) = db
+        .create_user_first_launch("carol".to_string(), Database::generate_device_id())
+        .unwrap();
+    db.add_friend(alice.id, carol.id).unwrap();
+    let carol_node = "0badc0ffee0ddf00d5e1f7a7e13371c0de1f00d5e1f7a7e13371c0de1f00d5e1";
+    db.save_friend_peer_address(alice.id, carol.id, carol_node, "")
+        .unwrap();
+    assert!(db
+        .get_all_friend_peer_addresses(alice.id)
+        .unwrap()
+        .iter()
+        .any(|(n, _)| n == carol_node));
+
+    db.cancel_friend_request(alice.id, carol.id).unwrap();
+    let addrs = db.get_all_friend_peer_addresses(alice.id).unwrap();
+    assert!(
+        !addrs.iter().any(|(n, _)| n == carol_node),
+        "Cancelled request must stop being dialable"
+    );
+}
+
+#[test]
+fn test_resend_queries_bind_typed_uuids() {
+    // Both FRIEND-RESEND loops in iroh_network drive themselves from these
+    // two queries. The id columns in p2p_connections are 16-byte BLOBs: a
+    // TEXT binding (user_id.to_string()) compares unequal to every stored
+    // row, and reading those columns as String errors out - so with either
+    // mistake both resend loops report "nothing to resend" forever, which is
+    // exactly how a queued FriendRequest stayed invisible on the receiver.
+    // One database per phone, like two real devices.
+    let alice_dir = TempDir::new().unwrap();
+    let alice_db = Database::new(&alice_dir.path().join("a.db").to_string_lossy()).unwrap();
+    let (alice, _) = alice_db
+        .create_user_first_launch("alice".to_string(), Database::generate_device_id())
+        .unwrap();
+
+    let bob_dir = TempDir::new().unwrap();
+    let bob_db = Database::new(&bob_dir.path().join("b.db").to_string_lossy()).unwrap();
+    let (bob, _) = bob_db
+        .create_user_first_launch("bob".to_string(), Database::generate_device_id())
+        .unwrap();
+
+    // Alice scans Bob's invite: her phone records an OUTGOING pending request
+    alice_db
+        .sync_peer_user(
+            &bob.display_name,
+            &bob.public_key.clone().unwrap(),
+            &bob.encryption_public_key.clone().unwrap(),
+        )
+        .unwrap();
+    alice_db.add_friend(alice.id, bob.id).unwrap();
+    let outgoing = alice_db.get_pending_outgoing_connections(alice.id).unwrap();
+    assert_eq!(
+        outgoing.len(),
+        1,
+        "Alice's pending outgoing request must be found"
+    );
+    assert_eq!(outgoing[0].0, bob.id);
+    assert_eq!(Some(outgoing[0].1.clone()), bob.public_key);
+
+    // Bob's phone receives the sealed FriendRequest
+    let peer = FriendHandshakePeer {
+        public_key: alice.public_key.clone().unwrap(),
+        encryption_public_key: alice.encryption_public_key.clone().unwrap(),
+        display_name: alice.display_name.clone(),
+        node_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789012345678901234567890abcd".to_string(),
+        relay_url: "https://relay.example/".to_string(),
+    };
+    assert_eq!(
+        bob_db.apply_incoming_friend_request(bob.id, &peer).unwrap(),
+        FriendHandshakeOutcome::NewIncomingRequest
+    );
+
+    // On Bob's side the request is incoming, not outgoing - the resend loop
+    // for OUR requests must not claim it
+    assert!(bob_db
+        .get_pending_outgoing_connections(bob.id)
+        .unwrap()
+        .is_empty());
+    assert!(bob_db
+        .get_accepted_incoming_connections(bob.id)
+        .unwrap()
+        .is_empty());
+
+    // Bob accepts: he now has an ACCEPTED connection the peer initiated, and
+    // that is what the FriendAccepted resend loop must find
+    bob_db.accept_friend_request(bob.id, alice.id).unwrap();
+    let incoming = bob_db.get_accepted_incoming_connections(bob.id).unwrap();
+    assert_eq!(
+        incoming.len(),
+        1,
+        "Bob's accepted incoming connection must be found"
+    );
+    assert_eq!(incoming[0].0, alice.id);
+    assert_eq!(Some(incoming[0].1.clone()), alice.public_key);
+
+    // Alice's request left the pending phase when the acceptance landed; her
+    // own row is self-initiated, so neither loop has work for her
+    alice_db
+        .apply_friend_accepted(alice.id, &{
+            let mut p = peer.clone();
+            p.public_key = bob.public_key.clone().unwrap();
+            p.encryption_public_key = bob.encryption_public_key.clone().unwrap();
+            p.display_name = bob.display_name.clone();
+            p
+        })
+        .unwrap();
+    assert!(alice_db
+        .get_pending_outgoing_connections(alice.id)
+        .unwrap()
+        .is_empty());
+    assert!(alice_db
+        .get_accepted_incoming_connections(alice.id)
+        .unwrap()
+        .is_empty());
 }
