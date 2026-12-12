@@ -439,7 +439,7 @@ select.textarea {
     -webkit-backdrop-filter: blur(var(--blur-regular)) saturate(150%);
     border: 2px dashed var(--color-border);
     border-radius: var(--border-radius-md);
-    color: rgba(255, 255, 255, 0.9);
+    color: var(--color-text-primary);
     font-size: var(--font-size-sm);
     font-weight: var(--font-weight-medium);
     cursor: pointer;
@@ -455,7 +455,7 @@ select.textarea {
 }
 
 .file-count {
-    color: rgba(255, 255, 255, 0.7);
+    color: var(--color-text-secondary);
     font-size: var(--font-size-xs);
     font-weight: var(--font-weight-medium);
 }
