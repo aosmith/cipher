@@ -296,3 +296,14 @@ magick icons/icon.png -trim icons/icon.png
   will be much smaller than the 140 MB debug APK.
 - When android-37 leaves preview, move compile/targetSdk to 37 to match the
   tauri template.
+- v0.4.8 shipped 2026-12-13 (undismissible update banner, Download button
+  opens https://cipher.social/download.html via opener, download page
+  added to cipher-public). TCL (AMN7QSONLFGA95AA) runs the 0.4.8 debug
+  build since then, upgraded with `install -r`, account intact; Pixel 9
+  was not touched.
+- No iOS artifact was cut for 0.4.8 (no macOS host on omega). The
+  tauri-plugin-opener wiring is Android-verified only; build and test the
+  iOS app on the Mac at the next release.
+- The mobile startup log does not print the app version (src/lib.rs just
+  says "Starting Cipher mobile app") - the startup-log rule wants the
+  version in it; add it at the next release.
