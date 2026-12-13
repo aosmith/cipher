@@ -1,5 +1,29 @@
 # Cipher Release Changelog
 
+## v0.4.8 - 2026-12-13
+
+### The update nudge becomes impossible to ignore
+
+- The update banner no longer has a dismiss control while an outdated
+  build is running, and a "dismissed" flag left behind by an older
+  version is ignored: the banner shows on every launch until the app is
+  actually updated.
+- The Download button now opens https://cipher.social/download.html in
+  the system browser through tauri-plugin-opener. The shell plugin's
+  open command had been failing silently on Android the whole time, it
+  is deprecated and spawns a desktop opener binary that does not exist
+  on the phone, which is why the button appeared to do nothing. The
+  opener permission is scoped to cipher.social and aosmith/cipher on
+  GitHub, mirroring the client-side download link validation.
+- The public site gained a download page that fills its version and
+  per-platform links from version.json at load time, so it needs no
+  per-release edit; version.json now also carries linux deb and rpm
+  links.
+- Verified on the TCL test phone: upgraded over 0.4.6 with the account
+  intact, the undismissible banner renders through the installed app's
+  own code, tapping Download brings Chrome to the front on the new
+  page, and scripts/check-16kb.sh passes on the release APK.
+
 ## v0.4.7 - 2026-12-13
 
 ### Toolchain refresh and 16 KB page-size support
