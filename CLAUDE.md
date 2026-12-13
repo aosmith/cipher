@@ -11,7 +11,7 @@ Cipher is a Tauri/Rust end-to-end encrypted peer-to-peer social network. Local-f
 - Iroh for P2P networking (DHT discovery, gossip protocol)
 - Glassmorphism UI with dark theme
 
-**Current Version**: 0.1.7
+**Current Version**: 0.4.7
 
 ## Key Commands
 
@@ -220,3 +220,70 @@ magick icons/icon.png -trim icons/icon.png
 - `src/app/iroh_commands.rs` - iroh_publish_post shows SealedEnvelope pattern
 - `src/app/crypto/sealed_box.rs` - GossipEnvelope encryption
 - `src/app/iroh_network.rs` - P2PMessage enum, handle_message() handlers
+
+## Release Flow on omega (Linux, verified shipping v0.4.7 2026-12-13)
+
+- `scripts/update-release-links.sh` is macOS-only (`sed -i ''`). Bump manually:
+  Cargo.toml, tauri{,.android,.ios,.mobile}.conf.json, releases/README.md,
+  gen/apple/project.yml, gen/apple/cipher-social_iOS/Info.plist (two <string>
+  version keys). Then `cargo build`/tauri build updates Cargo.lock - amend it
+  into the release commit before tagging.
+- Push with HTTPS: omega's SSH key is not authorized on GitHub.
+  `git push https://github.com/aosmith/cipher.git main vX.Y.Z` (gh CLI is
+  authenticated and set up as credential helper). Same for cipher-public.
+- Android release artifact is the DEBUG universal APK (debug keystore cert,
+  same as every release since 0.4.5). Build with:
+  `env JAVA_HOME=$(readlink -f $(which java) | xargs dirname | xargs dirname) ANDROID_HOME=$HOME/Android NDK_HOME=$HOME/Android/ndk/28.2.13676358 OPENSSL_STATIC=1 OPENSSL_VENDORED=1 cargo tauri android build --target aarch64 --debug`
+  ANDROID_HOME must be $HOME/Android; $HOME/Android/Sdk is an empty stub that
+  confuses tauri-cli's SDK detection.
+- `cargo install tauri-cli` needs `--locked` (2.13.0 breaks against fresh
+  minisign). Run long builds with setsid nohup - the shell wrapper kills
+  orphaned background jobs.
+- Before packaging the release APK run `./gradlew :app:clean` in
+  gen/android: incremental packaging can leave ~70 MB of dead space in the
+  APK zip.
+- `scripts/check-16kb.sh <apk>` is the 16 KB page-size gate (Play requires
+  it for API 35+ targets; updates from 2027-02-01). Must pass before release.
+  compile/targetSdk 36 for now - the tauri template says 37 but android-37
+  is still preview in sdkmanager.
+- scripts/build-linux.sh (docker) works but its final copy step flakily
+  fails; copy target/release/bundle/{deb,rpm}/*.0.4.x* to
+  releases/linux/latest/{Cipher.deb,Cipher.rpm} by hand. Binaries are not
+  committed. Remove the generated Dockerfile.linux-build afterwards.
+- `gh release create` `path#name` rename suffix does not apply; rename
+  assets via `gh api -X PATCH repos/aosmith/cipher/releases/assets/<id>
+  -f name=...`.
+- Public site lives in ~/Development/cipher-public (serves cipher.social).
+  Per release: bump version + APK link in version.json and index.html (badge
+  line + platform card), commit "vX.Y.Z: download link, badge and
+  version.json", push main. In-app update banner reads
+  https://cipher.social/version.json at launch (update-check.js, no-store).
+
+## Device Testing (adb + CDP)
+
+- Devices: 47111FDAQ00558 = Pixel 9 (real 16 KB device, PIN-locked),
+  AMN7QSONLFGA95AA = Lenovo T807D. Both wipe via `adb shell pm clear
+  com.cipher.social`.
+- Drive the WebView through Chrome DevTools: `adb -s <dev> forward
+  tcp:9222 localabstract:webview_devtools_remote_$(adb -s <dev> shell
+  pidof com.cipher.social)`, then a small node ws client against
+  http://localhost:9222/json (ws module is in repo node_modules). uiautomator
+  cannot see the WebView DOM, only native dialogs (that is how the 16 KB
+  compatibility dialog was read).
+- Pixel gotchas: Tauri IPC (invoke responses) stalls while the screen is
+  locked - wake/keep screen on for JS-driven steps (`svc power stayon true`,
+  revert after). uiautomator dumps the lockscreen PIN pad when locked.
+- Mesh reality: two fresh nodes with no friends stay at "0 neighbors" - that
+  is expected. The mesh forms when the discovery loop dials friend addresses
+  stored in the DB (after an invite is used). Stale UDP bindings after a
+  VPN/network change need a full app restart, not iroh_recover.
+- Rust-side logs: `adb logcat | grep RustStdoutStderr` (println + frontend
+  debug_log calls land there). console.log does not reach logcat.
+
+## Open threads
+
+- Play Store submission planned once out of beta - 16 KB requirement is met
+  as of v0.4.7; release-profile builds strip debuginfo so Play downloads
+  will be much smaller than the 140 MB debug APK.
+- When android-37 leaves preview, move compile/targetSdk to 37 to match the
+  tauri template.
