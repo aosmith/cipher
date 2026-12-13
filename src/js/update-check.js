@@ -1,12 +1,16 @@
 // Update check: once a day, read the version cipher.social publishes and, if
-// it is newer than this build, show a dismissible banner with a download
-// button. The published file is untrusted input: the version must parse, the
+// it is newer than this build, show a banner with a download button. While an
+// outdated version is running the banner has no dismiss control and stays on
+// screen. The button opens the download page in the system browser through
+// tauri-plugin-opener (the deprecated shell open command is broken on Android).
+// The published file is untrusted input: the version must parse, the
 // only links ever opened are https links on cipher.social or this project's
 // GitHub, and everything shown is set as text, never HTML.
 //
 // Format of https://cipher.social/version.json:
 //   { "version": "0.4.3",
-//     "downloads": { "android": "https://github.com/aosmith/cipher/releases/download/...",
+//     "downloads": { "page": "https://cipher.social/download.html",
+//                    "android": "https://github.com/aosmith/cipher/releases/download/...",
 //                    "default": "https://github.com/aosmith/cipher/releases/latest" } }
 
 const UpdateCheck = {
@@ -84,7 +88,10 @@ const UpdateCheck = {
                     const info = await response.json();
                     state.latest = this.parseVersion(info.version) ? info.version.trim() : null;
                     const downloads = (info && typeof info.downloads === 'object' && info.downloads) || {};
-                    state.download = this.safeDownloadUrl(downloads[this.platform()]) ||
+                    // Prefer the download page (it lists every platform and how to install),
+                    // fall back to a direct asset link when the site has no page yet.
+                    state.download = this.safeDownloadUrl(downloads.page) ||
+                        this.safeDownloadUrl(downloads[this.platform()]) ||
                         this.safeDownloadUrl(downloads.default);
                     state.checkedAt = Date.now();
                     this.saveState(state);
@@ -96,7 +103,9 @@ const UpdateCheck = {
             }
         }
 
-        if (state.latest && this.isNewer(state.latest, current) && state.dismissed !== state.latest) {
+        // No dismissed check: an outdated build always shows the banner. A
+        // "dismissed" flag left over from older versions is ignored.
+        if (state.latest && this.isNewer(state.latest, current)) {
             this.showBanner(state.latest, current, state.download);
         }
     },
@@ -118,24 +127,12 @@ const UpdateCheck = {
             download.className = 'btn btn-primary update-banner-download';
             download.textContent = 'Download';
             download.addEventListener('click', () => {
-                TauriAPI.invoke('plugin:shell|open', { path: downloadUrl }).catch((error) => {
-                    console.warn('[UPDATE] Could not open download link:', error);
+                TauriAPI.invoke('plugin:opener|open_url', { url: downloadUrl, with: null }).catch((error) => {
+                    console.warn('[UPDATE] Could not open download page:', error);
                 });
             });
             banner.appendChild(download);
         }
-
-        const dismiss = document.createElement('button');
-        dismiss.className = 'update-banner-dismiss';
-        dismiss.setAttribute('aria-label', 'Dismiss');
-        dismiss.textContent = '✕';
-        dismiss.addEventListener('click', () => {
-            const state = this.loadState();
-            state.dismissed = latest; // until an even newer version ships
-            this.saveState(state);
-            banner.remove();
-        });
-        banner.appendChild(dismiss);
 
         document.body.appendChild(banner);
     }

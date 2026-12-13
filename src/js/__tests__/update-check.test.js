@@ -62,10 +62,49 @@ describe('banner', () => {
         expect(window.__pwned).toBeUndefined();
     });
 
-    test('dismissing hides that version until a newer one ships', () => {
+    test('banner is not dismissible: no dismiss control at all', () => {
         UpdateCheck.showBanner('0.4.3', '0.4.2', null);
-        document.querySelector('.update-banner-dismiss').click();
-        expect(document.getElementById('updateBanner')).toBeNull();
-        expect(UpdateCheck.loadState().dismissed).toBe('0.4.3');
+        const banner = document.getElementById('updateBanner');
+        expect(banner).not.toBeNull();
+        expect(banner.querySelector('.update-banner-dismiss')).toBeNull();
+    });
+
+    test('a dismissed flag left over from an older version does not hide the banner', async () => {
+        const apk = 'https://github.com/aosmith/cipher/releases/download/v0.4.3/Cipher_0.4.3_android.apk';
+        global.TauriAPI = { invoke: jest.fn(() => Promise.resolve('0.4.2')) };
+        global.fetch = jest.fn(() => Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ version: '0.4.3', downloads: { android: apk } }),
+        }));
+        localStorage.setItem(UpdateCheck.STORAGE_KEY, JSON.stringify({
+            latest: '0.4.3',
+            download: apk,
+            dismissed: '0.4.3',       // closed the banner on an older build
+            checkedAt: Date.now(),    // fresh enough that no fetch is needed
+        }));
+        await UpdateCheck.run();
+        expect(document.getElementById('updateBanner')).not.toBeNull();
+    });
+
+    test('the download page wins over direct asset links', async () => {
+        const page = 'https://cipher.social/download.html';
+        const apk = 'https://github.com/aosmith/cipher/releases/download/v0.4.3/Cipher_0.4.3_android.apk';
+        global.TauriAPI = { invoke: jest.fn(() => Promise.resolve('0.4.2')) };
+        global.fetch = jest.fn(() => Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ version: '0.4.3', downloads: { page: page, android: apk } }),
+        }));
+        localStorage.removeItem(UpdateCheck.STORAGE_KEY);
+        await UpdateCheck.run();
+        expect(UpdateCheck.loadState().download).toBe(page);
+    });
+
+    test('Download opens the page in the system browser via the opener plugin', () => {
+        const invoke = jest.fn(() => Promise.resolve(null));
+        global.TauriAPI = { invoke };
+        const page = 'https://cipher.social/download.html';
+        UpdateCheck.showBanner('0.4.3', '0.4.2', page);
+        document.querySelector('.update-banner-download').click();
+        expect(invoke).toHaveBeenCalledWith('plugin:opener|open_url', { url: page, with: null });
     });
 });

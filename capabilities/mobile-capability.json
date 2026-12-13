@@ -6,6 +6,13 @@
   "permissions": [
     "core:default",
     "shell:allow-open",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://cipher.social/**" },
+        { "url": "https://github.com/aosmith/cipher/**" }
+      ]
+    },
     "barcode-scanner:allow-scan",
     "barcode-scanner:allow-cancel",
     "barcode-scanner:allow-check-permissions",

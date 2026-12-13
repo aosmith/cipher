@@ -254,10 +254,19 @@ magick icons/icon.png -trim icons/icon.png
   assets via `gh api -X PATCH repos/aosmith/cipher/releases/assets/<id>
   -f name=...`.
 - Public site lives in ~/Development/cipher-public (serves cipher.social).
-  Per release: bump version + APK link in version.json and index.html (badge
-  line + platform card), commit "vX.Y.Z: download link, badge and
-  version.json", push main. In-app update banner reads
-  https://cipher.social/version.json at launch (update-check.js, no-store).
+  Per release: bump version and all five download URLs in version.json
+  (page/android/linux/linux_rpm/default) and index.html (badge line +
+  platform card), commit "vX.Y.Z: download link, badge and
+  version.json", push main. download.html fills itself from version.json,
+  so it needs no per-release edit. In-app update banner reads
+  https://cipher.social/version.json at launch (update-check.js, no-store),
+  prefers downloads.page, and opens it with plugin:opener|open_url
+  (scoped in capabilities to cipher.social + aosmith/cipher on github).
+  Never use the shell plugin's open command on mobile: it is deprecated
+  and fails on Android with "Scoped shell IO error: No such file or
+  directory" because it spawns a desktop opener binary.
+- The banner is deliberately undismissible while the build is outdated
+  (old localStorage "dismissed" flags are ignored by design).
 
 ## Device Testing (adb + CDP)
 

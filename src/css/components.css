@@ -2254,17 +2254,6 @@ select.textarea {
     min-width: 0;
 }
 
-.update-banner-dismiss {
-    background: none;
-    border: none;
-    color: var(--color-text-secondary);
-    font-size: var(--font-size-base);
-    cursor: pointer;
-    padding: 4px 8px;
-    min-height: 0;
-    min-width: 0;
-}
-
 /* ===========================================
    IMAGE ACTIONS (press and hold an image)
    =========================================== */

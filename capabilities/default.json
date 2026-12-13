@@ -3,5 +3,15 @@
   "description": "Default capability for Cipher app",
   "local": true,
   "windows": ["main"],
-  "permissions": ["core:default", "shell:allow-open"]
+  "permissions": [
+    "core:default",
+    "shell:allow-open",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://cipher.social/**" },
+        { "url": "https://github.com/aosmith/cipher/**" }
+      ]
+    }
+  ]
 }

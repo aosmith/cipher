@@ -105,6 +105,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init::<tauri::Wry>())
+        .plugin(tauri_plugin_opener::init::<tauri::Wry>())
         .setup(setup_app)
         .invoke_handler(tauri::generate_handler![
             // User management

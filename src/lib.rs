@@ -26,6 +26,7 @@ use app::community_commands::{
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_barcode_scanner::init())
         .setup(|app| {
             println!("Starting Cipher mobile app");
