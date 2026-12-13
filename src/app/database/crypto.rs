@@ -63,8 +63,8 @@ impl Database {
 
         // SECURITY: Generate ephemeral key pair for forward secrecy
         // Even if long-term keys are compromised, past messages remain secure
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
+        use rand::RngExt;
+        let mut rng = rand::rng();
         let mut ephemeral_secret_bytes = [0u8; 32];
         rng.fill(&mut ephemeral_secret_bytes);
         let ephemeral_private = StaticSecret::from(ephemeral_secret_bytes);
@@ -254,8 +254,8 @@ impl Database {
         };
 
         // Generate random entropy
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
+        use rand::RngExt;
+        let mut rng = rand::rng();
         let mut entropy = vec![0u8; entropy_size];
         rng.fill(&mut entropy[..]);
 
@@ -356,10 +356,7 @@ impl Database {
     /// Securely hash recovery phrase using Argon2id
     /// This is the primary method for hashing recovery phrases in production
     pub fn hash_recovery_phrase_secure(phrase: &str) -> Result<String, String> {
-        use argon2::{
-            password_hash::{PasswordHasher, SaltString},
-            Algorithm, Argon2, Params, Version,
-        };
+        use argon2::{password_hash::PasswordHasher, Algorithm, Argon2, Params, Version};
 
         // Use Argon2id with production-ready parameters
         // Memory: 64MB, Iterations: 3, Parallelism: 4
@@ -371,12 +368,10 @@ impl Database {
                 .map_err(|e| format!("Failed to create Argon2 params: {}", e))?,
         );
 
-        // Generate a cryptographically secure random salt
-        let salt = SaltString::generate(&mut rand::thread_rng());
-
-        // Hash the recovery phrase
+        // Hash the recovery phrase; the PHC string embeds a fresh
+        // cryptographically secure salt (argon2 0.6 generates it internally)
         argon2
-            .hash_password(phrase.as_bytes(), &salt)
+            .hash_password(phrase.as_bytes())
             .map(|hash| hash.to_string())
             .map_err(|e| format!("Failed to hash recovery phrase: {}", e))
     }
@@ -455,8 +450,8 @@ pub fn encrypt_for_user(
     let cipher = XChaCha20Poly1305::new(key);
 
     // Generate nonce
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
+    use rand::RngExt;
+    let mut rng = rand::rng();
     let mut nonce_bytes = [0u8; 24];
     rng.fill(&mut nonce_bytes);
     let nonce = XNonce::from_slice(&nonce_bytes);

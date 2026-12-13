@@ -2,9 +2,9 @@ use rusqlite::{Connection, Result as SqliteResult};
 
 /// Generate a random device ID (16 bytes hex = 32 chars)
 fn generate_device_id() -> String {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    let bytes: [u8; 16] = rng.gen();
+    use rand::RngExt;
+    let mut rng = rand::rng();
+    let bytes: [u8; 16] = rng.random();
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 

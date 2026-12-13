@@ -9,7 +9,7 @@
 // cannot decrypt recorded traffic that was sealed to a deleted pre-key.
 
 use base64::{engine::general_purpose, Engine as _};
-use rand::Rng;
+use rand::RngExt;
 use rusqlite::{params, OptionalExtension, Result as SqliteResult};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
@@ -66,7 +66,7 @@ impl Database {
     ) -> Result<PublishedPrekey, String> {
         // Generate a random X25519 keypair
         let mut secret = [0u8; 32];
-        rand::thread_rng().fill(&mut secret);
+        rand::rng().fill(&mut secret);
         let static_secret = StaticSecret::from(secret);
         let public = X25519PublicKey::from(&static_secret);
         let public_b64 = general_purpose::STANDARD.encode(public.as_bytes());

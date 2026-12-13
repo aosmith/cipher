@@ -543,8 +543,8 @@ impl Database {
     /// Generate a unique device ID (used by seed_fixture binary)
     #[allow(dead_code)]
     pub fn generate_device_id() -> String {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
+        use rand::RngExt;
+        let mut rng = rand::rng();
         let mut device_bytes = [0u8; 16];
         rng.fill(&mut device_bytes);
 

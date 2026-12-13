@@ -172,13 +172,13 @@ impl Database {
 
     /// Generate a random 8-character invite code (uppercase letters and digits)
     pub fn generate_invite_code() -> String {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
+        use rand::RngExt;
+        let mut rng = rand::rng();
         let mut code = String::with_capacity(8);
         let charset = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
         for _ in 0..8 {
-            let idx = rng.gen_range(0..charset.len());
+            let idx = rng.random_range(0..charset.len());
             code.push(charset[idx] as char);
         }
 

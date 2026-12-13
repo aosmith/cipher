@@ -15,8 +15,8 @@ use iroh::Watcher;
 use iroh_blobs::api::downloader::Downloader;
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::BlobsProtocol;
-use iroh_gossip::api::{Event as GossipEvent, GossipReceiver, GossipSender};
 use iroh_gossip::ALPN;
+use iroh_gossip::{Event as GossipEvent, GossipReceiver, GossipSender};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -82,7 +82,7 @@ pub enum P2PMessage {
 struct TopicSubscription {
     broadcast_tx: tokio::sync::mpsc::UnboundedSender<OutgoingMessage>,
     #[allow(dead_code)] // Kept for future dynamic peer joining
-    gossip_sender: Arc<iroh_gossip::api::GossipSender>,
+    gossip_sender: Arc<iroh_gossip::GossipSender>,
 }
 
 /// A message queued for gossip broadcast.
@@ -314,7 +314,7 @@ pub struct IrohNetwork {
     pub public_key: String,
     pub device_id: Option<String>,
     pub endpoint: Arc<Mutex<Option<iroh::Endpoint>>>,
-    pub gossip: Arc<Mutex<Option<iroh_gossip::net::Gossip>>>,
+    pub gossip: Arc<Mutex<Option<iroh_gossip::Gossip>>>,
     pub router: Arc<Mutex<Option<Router>>>,
     /// Blob store for large file transfers (images, attachments)
     /// Uses iroh-blobs for efficient P2P transfer over existing NAT-traversed connections.
@@ -516,7 +516,7 @@ impl IrohNetwork {
         // EXPLICIT max message size: the library default is 4096 bytes, which
         // real sealed envelopes exceed - oversize messages were silently
         // failing to broadcast.
-        let gossip = iroh_gossip::net::Gossip::builder()
+        let gossip = iroh_gossip::Gossip::builder()
             .max_message_size(GOSSIP_MAX_MESSAGE_SIZE)
             .spawn(endpoint.clone());
 
@@ -790,7 +790,7 @@ impl IrohNetwork {
         };
 
         // Convert topic string to TopicId
-        let topic_id = iroh_gossip::proto::TopicId::from(Self::topic_to_id(topic));
+        let topic_id = iroh_gossip::TopicId::from(Self::topic_to_id(topic));
 
         // Convert String NodeIds to iroh::EndpointId types
         let bootstrap_peers: Vec<iroh::EndpointId> = peer_node_ids
@@ -1053,6 +1053,11 @@ impl IrohNetwork {
                                     network.request_device_sync().await;
                                 }
                             });
+                        }
+                        // Event is #[non_exhaustive]; log anything new instead of
+                        // silently ignoring it
+                        Some(Ok(other)) => {
+                            println!("[IROH-STREAM] Unhandled gossip event on topic {}: {:?}", topic, other);
                         }
                         Some(Err(e)) => {
                             println!("[IROH-STREAM] ✗ Error on topic {} stream: {}", topic, e);
@@ -5143,7 +5148,7 @@ impl IrohNetwork {
         use base64::Engine as _;
         use chacha20poly1305::aead::{Aead, KeyInit};
         use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-        use rand::Rng;
+        use rand::RngExt;
 
         let mut failures = Vec::new();
 
@@ -5192,7 +5197,7 @@ impl IrohNetwork {
             // Encrypt blob data before storing (Signal/WhatsApp style wire
             // format: fresh random key, 24-byte nonce prepended)
             let (encrypted_data, key_bytes) = {
-                let mut rng = rand::thread_rng();
+                let mut rng = rand::rng();
                 let mut key_bytes = [0u8; 32];
                 rng.fill(&mut key_bytes);
                 let mut nonce_bytes = [0u8; 24];

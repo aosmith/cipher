@@ -5,11 +5,7 @@ use futures_lite::StreamExt;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr};
-use iroh_gossip::{
-    api::Event,
-    net::{Gossip, GOSSIP_ALPN},
-    proto::TopicId,
-};
+use iroh_gossip::{Event, Gossip, TopicId, ALPN as GOSSIP_ALPN};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;

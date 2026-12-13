@@ -561,8 +561,8 @@ mod tests {
 
     /// Helper to generate a test X25519 keypair
     fn generate_test_keypair() -> (String, String) {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
+        use rand::RngExt;
+        let mut rng = rand::rng();
         let mut secret_bytes = [0u8; 32];
         rng.fill(&mut secret_bytes);
 
@@ -577,8 +577,8 @@ mod tests {
 
     /// Helper to generate a test Ed25519 signing keypair (sender identity)
     fn generate_signing_keypair() -> (String, String) {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
+        use rand::RngExt;
+        let mut rng = rand::rng();
         let mut secret_bytes = [0u8; 32];
         rng.fill(&mut secret_bytes);
 

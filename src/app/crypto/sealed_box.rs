@@ -21,7 +21,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
     Key, XChaCha20Poly1305, XNonce,
 };
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
@@ -389,7 +389,7 @@ impl GossipEnvelope {
         plaintext.resize(padded_len(plaintext.len()), b' ');
 
         // Encrypt the payload ONCE under a random content key
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut content_key = [0u8; 32];
         rng.fill(&mut content_key);
         let mut nonce_bytes = [0u8; 24];
@@ -710,7 +710,7 @@ impl SealedBox {
             X25519PublicKey::from(<[u8; 32]>::try_from(recipient_pub_bytes.as_slice()).unwrap());
 
         // Generate ephemeral keypair for forward secrecy
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut ephemeral_secret_bytes = [0u8; 32];
         rng.fill(&mut ephemeral_secret_bytes);
         let ephemeral_private = StaticSecret::from(ephemeral_secret_bytes);
@@ -806,7 +806,7 @@ impl SealedBox {
 
 /// Generate a random message ID (32 bytes, hex encoded)
 fn generate_message_id() -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut id = [0u8; 32];
     rng.fill(&mut id);
     hex::encode(id)
@@ -818,8 +818,8 @@ mod tests {
 
     /// X25519 keypair (encryption) as (public_b64, private_b64)
     fn x25519_keypair() -> (String, String) {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
+        use rand::RngExt;
+        let mut rng = rand::rng();
         let mut secret = [0u8; 32];
         rng.fill(&mut secret);
         let private = StaticSecret::from(secret);
@@ -832,8 +832,8 @@ mod tests {
 
     /// Ed25519 keypair (signing) as (public_b64, private_b64)
     fn ed25519_keypair() -> (String, String) {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
+        use rand::RngExt;
+        let mut rng = rand::rng();
         let mut secret = [0u8; 32];
         rng.fill(&mut secret);
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&secret);

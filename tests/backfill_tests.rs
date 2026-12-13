@@ -101,10 +101,10 @@ fn test_authored_posts_since_bounds_and_orders() {
 }
 
 fn x25519_keypair() -> (String, String) {
-    use rand::Rng;
+    use rand::RngExt;
     use x25519_dalek::{PublicKey, StaticSecret};
     let mut secret = [0u8; 32];
-    rand::thread_rng().fill(&mut secret);
+    rand::rng().fill(&mut secret);
     let sk = StaticSecret::from(secret);
     (
         general_purpose::STANDARD.encode(PublicKey::from(&sk).as_bytes()),
@@ -113,9 +113,9 @@ fn x25519_keypair() -> (String, String) {
 }
 
 fn ed25519_keypair() -> (String, String) {
-    use rand::Rng;
+    use rand::RngExt;
     let mut secret = [0u8; 32];
-    rand::thread_rng().fill(&mut secret);
+    rand::rng().fill(&mut secret);
     let sk = ed25519_dalek::SigningKey::from_bytes(&secret);
     (
         general_purpose::STANDARD.encode(sk.verifying_key().to_bytes()),

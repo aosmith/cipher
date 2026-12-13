@@ -7,11 +7,7 @@ use futures_lite::StreamExt;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use iroh_gossip::{
-    api::Event,
-    net::{Gossip, GOSSIP_ALPN},
-    proto::TopicId,
-};
+use iroh_gossip::{Event, Gossip, TopicId, ALPN as GOSSIP_ALPN};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,8 +28,8 @@ pub struct TestNode {
 /// A subscription to a gossip topic with send/receive capabilities
 pub struct TopicSubscription {
     pub topic_id: TopicId,
-    sender: iroh_gossip::api::GossipSender,
-    receiver: Arc<Mutex<iroh_gossip::api::GossipReceiver>>,
+    sender: iroh_gossip::GossipSender,
+    receiver: Arc<Mutex<iroh_gossip::GossipReceiver>>,
 }
 
 impl TestNode {

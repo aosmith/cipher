@@ -1,4 +1,4 @@
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
@@ -68,8 +68,8 @@ impl From<SqliteUuid> for String {
 
 // Store as BLOB (16 bytes) instead of TEXT (36 bytes) - 55% space saving
 impl ToSql for SqliteUuid {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_bytes())))
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        a.assign_transient_blob(self.as_bytes())
     }
 }
 

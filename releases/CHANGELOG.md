@@ -1,5 +1,30 @@
 # Cipher Release Changelog
 
+## v0.4.7 - 2026-12-13
+
+### Toolchain refresh and 16 KB page-size support
+
+- The Android build now passes Google Play's 16 KB page-size check. The
+  one stale library, the CameraX image helper, came from the
+  barcode-scanner plugin pinning a four-year-old camera-core; bumping
+  the plugin brings 16 KB-aligned builds of its own, and the packaging
+  workaround that used to hide the problem is gone. The Pixel 9
+  compatibility dialog no longer appears, and `scripts/check-16kb.sh`
+  gates every release build from here on.
+- The whole stack moved to what Tauri 2.13 templates ship: tauri and
+  its plugins, Android Gradle Plugin 9.5, Gradle 9.9, Kotlin 2.2, plus
+  rusqlite 0.44, the dalek crates at 3.0, iroh 1.7 with gossip 0.103
+  and blobs 0.105, argon2 0.6, bip39 3.0 and rand 0.10. Recovery-phrase
+  hashing now lets argon2 embed a fresh salt in the PHC string, exactly
+  as before, just no hand-rolled salt step.
+- Gossip events gained a "lagged" signal from the library: when our
+  receive queue overflows we now clear the backfill rate-limits and
+  re-sync instead of silently dropping content, and any future event
+  kind gets logged rather than ignored.
+- Verified on both test phones after full wipe: fresh accounts, invite,
+  friendship, a post crossing the mesh in seconds with correct
+  attribution, and the sign-out purge unchanged.
+
 ## v0.4.6 - 2026-12-12
 
 ### Signing out wipes the device clean

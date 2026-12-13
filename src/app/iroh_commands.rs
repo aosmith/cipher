@@ -143,9 +143,9 @@ pub async fn iroh_initialize(
             .map_err(|_| "Invalid keypair file size".to_string())?
     } else {
         println!("[IROH-INIT] Generating new random device keypair...");
-        use rand::RngCore;
+        use rand::Rng;
         let mut seed = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut seed);
+        rand::rng().fill_bytes(&mut seed);
 
         println!("[IROH-INIT] Saving device keypair to {:?}", keypair_path);
         fs::write(&keypair_path, seed)
